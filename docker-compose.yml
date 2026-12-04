@@ -1,0 +1,65 @@
+services:
+  postgres_postgis:
+    image: postgis/postgis:16-3.4
+    container_name: tramchim_postgis
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tramchim}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tramchim_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-tramchim_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgis_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tramchim} -d ${POSTGRES_DB:-tramchim_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: tramchim_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  fastapi_app:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tramchim_api
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://tramchim:tramchim_secret@postgres_postgis:5432/tramchim_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres_postgis:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_worker:
+    build:
+      context: ./ai_worker
+      dockerfile: Dockerfile
+    container_name: tramchim_worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://tramchim:tramchim_secret@postgres_postgis:5432/tramchim_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    depends_on:
+      postgres_postgis:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgis_data:

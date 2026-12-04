@@ -1,0 +1,28 @@
+# Environment
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Geospatial / AI artifacts
+*.tif
+*.tiff
+*.SAFE/
+*.pt
+*.pth
+*.onnx
+*.json.key
+gee-key.json
+data/
+outputs/
+logs/
