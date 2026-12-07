@@ -20,7 +20,7 @@ services:
     image: redis:7-alpine
     container_name: tramchim_redis
     ports:
-      - "6379:6379"
+      - "6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -37,8 +37,13 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://tramchim:tramchim_secret@postgres_postgis:5432/tramchim_db}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      DATA_DIR: /app/data
+      MODEL_WEIGHTS_PATH: ${MODEL_WEIGHTS_PATH:-/app/data/models/unet_resnet34.pt}
     ports:
-      - "8000:8000"
+      - "8001:8000"
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets:ro
     depends_on:
       postgres_postgis:
         condition: service_healthy
@@ -55,11 +60,34 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://tramchim:tramchim_secret@postgres_postgis:5432/tramchim_db}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      DATA_DIR: /app/data
+      MODEL_WEIGHTS_PATH: ${MODEL_WEIGHTS_PATH:-/app/data/models/unet_resnet34.pt}
+      NVIDIA_VISIBLE_DEVICES: all
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     depends_on:
       postgres_postgis:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: tramchim_frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - fastapi_app
 
 volumes:
   postgis_data:

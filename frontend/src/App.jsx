@@ -1,74 +1,2265 @@
-import { useState } from "react";
-import Map from "react-map-gl/maplibre";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { guessPeriod } from "./components/imageryPeriods";
+import { useSeasonalImagery } from "./hooks/useSeasonalImagery";
+import {
+  autoClusterBox,
+  cancelRetrainUnet,
+  cancelTask,
+  clearWebLabels,
+  compareTasks,
+  deleteTask,
+  fetchActiveRetrainJob,
+  fetchRetrainStatus,
+  fetchS2ReferenceMeta,
+  fetchSystemStatus,
+  fetchTaskHistory,
+  fetchTaskStatus,
+  fetchTrainStats,
+  fetchWebLabels,
+  generateActiveOverlay,
+  getResultBundleUrl,
+  getTrainWebSocketUrl,
+  inspectWebLabel,
+  magicWandLabel,
+  preflightScenes,
+  prelabelViewport,
+  rasterizeWebLabels,
+  rollbackModelCheckpoint,
+  sanitizeWebLabels,
+  startRetrainUnet,
+  submitPrediction,
+} from "./api/predict";
+import ControlPanel, { AOI_PRESETS } from "./components/ControlPanel";
+import DensityMap from "./components/DensityMap";
+import {
+  DEFAULT_S2_GRID_ORIGIN,
+  MIN_LABEL_AREA_M2,
+  RECOMMENDED_MIN_AREA_M2,
+  computeFeatureAreaM2,
+  computeLineLengthM,
+  computePolygonMetrics,
+  findCrossClassOverlaps,
+  getEffectiveLabelColor,
+  getFeatureCenterLngLat,
+  getLabelClassMeta,
+  hasSelfIntersection,
+  resolveImportedClassId,
+  shiftGeometryByMeters,
+  shrinkPolygonToCore,
+  stripZCoords,
+} from "./components/labelClasses";
 
-const TRAM_CHIM_CENTER = {
-  longitude: 105.55,
-  latitude: 10.71,
-  zoom: 12,
-};
+const STORAGE_KEY_LABELS = "tramchim_web_labels_v1";
+
+function loadInitialLabels() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_LABELS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function extractPolygonGeometry(parsed) {
+  if (!parsed || typeof parsed !== "object") return null;
+  if (parsed.type === "Polygon") return parsed;
+  if (parsed.type === "Feature" && parsed.geometry?.type === "Polygon") {
+    return parsed.geometry;
+  }
+  if (parsed.type === "FeatureCollection" && Array.isArray(parsed.features)) {
+    const poly = parsed.features.find((f) => f.geometry?.type === "Polygon");
+    return poly ? poly.geometry : null;
+  }
+  return null;
+}
+
+function flattenLabelFeatures(rawList, fallbackClassId = 1, prefix = "imp") {
+  const out = [];
+  const stamp = Date.now();
+  const pushGeometry = (g, baseId, baseProps, rawProps) => {
+    if (!g) return;
+    if (g.type === "GeometryCollection" && Array.isArray(g.geometries || g.geoms)) {
+      (g.geometries || g.geoms).forEach((sub, si) =>
+        pushGeometry(sub, `${baseId}-g${si}`, baseProps, rawProps)
+      );
+      return;
+    }
+    if (g.type === "Polygon" && Array.isArray(g.coordinates) && g.coordinates[0]?.length >= 3) {
+      const cleanCoords = stripZCoords(g.coordinates);
+      cleanCoords.forEach((ring) => {
+        if (!Array.isArray(ring) || ring.length < 3) return;
+        const first = ring[0];
+        const last = ring[ring.length - 1];
+        if (first[0] !== last[0] || first[1] !== last[1]) ring.push([...first]);
+      });
+      const validRings = cleanCoords.filter((ring) => Array.isArray(ring) && ring.length >= 4);
+      const outer = validRings[0];
+      if (!outer || outer.length < 4) return;
+      const areaM2 = computePolygonMetrics(outer).areaM2;
+      out.push({
+        id: baseId,
+        type: "Feature",
+        properties: { ...baseProps, area_m2: rawProps?.area_m2 ?? areaM2 },
+        geometry: { type: "Polygon", coordinates: validRings },
+      });
+    } else if (g.type === "MultiPolygon" && Array.isArray(g.coordinates)) {
+      g.coordinates.forEach((polyCoords, partIdx) => {
+        pushGeometry({ type: "Polygon", coordinates: polyCoords }, `${baseId}-p${partIdx}`, baseProps, rawProps);
+      });
+    } else if (g.type === "LineString" && Array.isArray(g.coordinates) && g.coordinates.length >= 2) {
+      const cleanLine = stripZCoords(g.coordinates);
+      if (cleanLine.length < 2) return;
+      const buf = Math.max(2.5, Math.min(50, Number(rawProps?.buffer_m || 10)));
+      const lenM = computeLineLengthM(cleanLine);
+      out.push({
+        id: baseId,
+        type: "Feature",
+        properties: { ...baseProps, buffer_m: buf, length_m: lenM, area_m2: Math.round(lenM * buf * 2) },
+        geometry: { type: "LineString", coordinates: cleanLine },
+      });
+    } else if (g.type === "MultiLineString" && Array.isArray(g.coordinates)) {
+      g.coordinates.forEach((lineCoords, partIdx) => {
+        pushGeometry({ type: "LineString", coordinates: lineCoords }, `${baseId}-l${partIdx}`, baseProps, rawProps);
+      });
+    }
+  };
+  (Array.isArray(rawList) ? rawList : []).forEach((f, idx) => {
+    const g = f?.geometry;
+    if (!g) return;
+    const { classId } = resolveImportedClassId(f.properties, fallbackClassId);
+    const baseProps = {
+      class_id: classId,
+      ...(f.properties?.source ? { source: f.properties.source } : {}),
+    };
+    pushGeometry(g, f.id || `${prefix}-${stamp}-${idx}`, baseProps, f.properties || {});
+  });
+  return out;
+}
 
 export default function App() {
+  const [activeTab, setActiveTab] = useState("analyze");
+  const [aoiGeojson, setAoiGeojson] = useState(AOI_PRESETS[0].geojson);
+  const [drawTarget, setDrawTarget] = useState(null); // null | "aoi" | "label"
+  const [labelTool, setLabelTool] = useState("rect"); // "rect" | "lasso" | "poly" | "line" | "wand" | "probe" | "cluster" | "edit"
+  const [lineBufferM, setLineBufferM] = useState(5);
+  const [autoInspectEnabled, setAutoInspectEnabled] = useState(true);
+  const [inspectResult, setInspectResult] = useState(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const inspectTargetRef = useRef({ kind: "probe", featureId: null });
+  const inspectSeqRef = useRef(0);
+  const s2MetaPromiseRef = useRef(null);
+  const [autoSnapLabels, setAutoSnapLabels] = useState(true);
+  const [wandTolerance, setWandTolerance] = useState(16);
+  const [clusterK, setClusterK] = useState(5);
+  const [selectedLabelId, setSelectedLabelId] = useState(null);
+  const [draftCoords, setDraftCoords] = useState([]);
+  const [selectedLabelClass, setSelectedLabelClass] = useState(1);
+  const [labelFeatures, setLabelFeatures] = useState(loadInitialLabels);
+  const [undoDepth, setUndoDepth] = useState(0);
+  const [showWebLabels, setShowWebLabels] = useState(true);
+  const [isSavingLabels, setIsSavingLabels] = useState(false);
+  const [isSanitizingLabels, setIsSanitizingLabels] = useState(false);
+  const [maskDirty, setMaskDirty] = useState(false);
+  const [trainEpochs, setTrainEpochs] = useState(15);
+  const [isPrelabeling, setIsPrelabeling] = useState(false);
+  const [isClustering, setIsClustering] = useState(false);
+  const [isWandLoading, setIsWandLoading] = useState(false);
+  const [labelFeedback, setLabelFeedback] = useState(null);
+  const [s2RefMeta, setS2RefMeta] = useState(null);
+  const [s2RefKind, setS2RefKind] = useState("none"); // "none" | "rgb" | "false"
+  const [isPeekingRgb, setIsPeekingRgb] = useState(false);
+  const [showLabelGuide, setShowLabelGuide] = useState(false);
+  const [syncSatelliteColors, setSyncSatelliteColors] = useState(true);
+  const [showAnalysisInLabeling, setShowAnalysisInLabeling] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [retrainJobId, setRetrainJobId] = useState(null);
+  const [retrainStatus, setRetrainStatus] = useState(null);
+  const [trainStats, setTrainStats] = useState(null);
+  const [trainStatsLoading, setTrainStatsLoading] = useState(false);
+  const [serverDiagnostics, setServerDiagnostics] = useState([]);
+  const [trainEncoder, setTrainEncoder] = useState("resnet34");
+  const [activeOverlay, setActiveOverlay] = useState(null);
+  const [activeOverlayKind, setActiveOverlayKind] = useState("none");
+  const [isOverlayLoading, setIsOverlayLoading] = useState(false);
+  const [preflightInfo, setPreflightInfo] = useState(null);
+  const [isPreflighting, setIsPreflighting] = useState(false);
+  const [isRollingBack, setIsRollingBack] = useState(false);
+  const [flyToRequest, setFlyToRequest] = useState(null);
+  const isDrawing = drawTarget !== null;
+  const labelFeaturesRef = useRef(labelFeatures);
+  labelFeaturesRef.current = labelFeatures;
+  const undoStackRef = useRef([]);
+  const peekCleanupRef = useRef(null);
+  const spacePanUsedRef = useRef(false);
+  const historyLoadSeqRef = useRef(0);
+  const mapBoundsRef = useRef([105.51, 10.68, 105.59, 10.74]);
+
+  const [basemap, setBasemap] = useState("streets");
+  const [viewMode, setViewMode] = useState("2d");
+  const [opacity, setOpacity] = useState(0.72);
+  const [showClassification, setShowClassification] = useState(false);
+  const [visibleClasses, setVisibleClasses] = useState({
+    Thưa: true,
+    "Trung bình": true,
+    Dày: true,
+  });
+
+  const [systemStatus, setSystemStatus] = useState(null);
+  const [modelMode, setModelMode] = useState("auto");
   const [startDate, setStartDate] = useState("2025-01-01");
   const [endDate, setEndDate] = useState("2025-03-31");
+  const [taskId, setTaskId] = useState(null);
+  const [activeTaskId, setActiveTaskId] = useState(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressLabel, setProgressLabel] = useState("");
   const [status, setStatus] = useState("Sẵn sàng phân tích");
+  const [statusTone, setStatusTone] = useState("info");
+
+  const [summaryStats, setSummaryStats] = useState(null);
+  const [resultUrls, setResultUrls] = useState(null);
+  const [densityGeojson, setDensityGeojson] = useState(null);
+  const [compareData, setCompareData] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [focusTrigger, setFocusTrigger] = useState(0);
+  const didAutoLoadRef = useRef(false);
+  const seasonal = useSeasonalImagery();
+  const seasonalRef = useRef(seasonal);
+  seasonalRef.current = seasonal;
+
+  const handleToggleClass = useCallback((cls) => {
+    setVisibleClasses((prev) => ({
+      ...prev,
+      [cls]: prev[cls] === false,
+    }));
+  }, []);
+
+  const loadCompletedTask = useCallback(async (item) => {
+    const seq = (historyLoadSeqRef.current += 1);
+    setActiveTaskId(item.task_id);
+    if (item.aoi_geojson) setAoiGeojson(item.aoi_geojson);
+    if (item.start_date) setStartDate(item.start_date);
+    if (item.end_date) setEndDate(item.end_date);
+    setSummaryStats(item.summary_stats || null);
+    setResultUrls(
+      item.result_geojson_url || item.result_tiff_url
+        ? {
+            geojson: item.result_geojson_url,
+            tiff: item.result_tiff_url,
+            composite: item.result_composite_url || `/api/results/${item.task_id}/composite.tif`,
+          }
+        : null
+    );
+    if (item.result_geojson_url) {
+      try {
+        const res = await fetch(item.result_geojson_url);
+        if (seq !== historyLoadSeqRef.current) return;
+        if (res.ok) {
+          setDensityGeojson(await res.json());
+        } else {
+          setDensityGeojson(null);
+        }
+      } catch {
+        if (seq !== historyLoadSeqRef.current) return;
+        setDensityGeojson(null);
+      }
+      if (seq !== historyLoadSeqRef.current) return;
+      setFocusTrigger((n) => n + 1);
+      setStatus(`Đang xem kết quả ${item.start_date} → ${item.end_date}`);
+      setStatusTone("info");
+      if (seasonalRef.current?.enabled && seasonalRef.current?.compareMode === "single") {
+        const gp = guessPeriod(item.start_date, item.end_date);
+        if (gp) seasonalRef.current.selectSlot("a", gp.year, gp.period);
+      }
+    } else {
+      setDensityGeojson(null);
+    }
+  }, []);
+
+  const refreshHistoryAndSystem = useCallback(async () => {
+    try {
+      const [items, sys] = await Promise.all([fetchTaskHistory(30), fetchSystemStatus()]);
+      setHistory(items);
+      setSystemStatus(sys);
+      if (!didAutoLoadRef.current) {
+        didAutoLoadRef.current = true;
+        const latestSuccess = items.find((i) => i.status === "SUCCESS" && i.result_geojson_url);
+        if (latestSuccess) {
+          await loadCompletedTask(latestSuccess);
+        }
+      }
+    } catch {
+      // Backend might be restarting
+    }
+  }, [loadCompletedTask]);
+
+  const refreshTrainStats = useCallback(async () => {
+    setTrainStatsLoading(true);
+    try {
+      const stats = await fetchTrainStats();
+      setTrainStats(stats);
+    } catch {
+      // Worker might be warming up
+    } finally {
+      setTrainStatsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshHistoryAndSystem();
+    fetchActiveRetrainJob()
+      .then((res) => {
+        if (res?.active && res.job_id) {
+          setRetrainJobId(res.job_id);
+          setRetrainStatus(res);
+        }
+      })
+      .catch(() => {});
+    if (labelFeaturesRef.current.length === 0) {
+      fetchWebLabels()
+        .then((fc) => {
+          const loaded = flattenLabelFeatures(fc?.features, 1, "srv");
+          if (loaded.length > 0) {
+            setLabelFeatures(loaded);
+            setMaskDirty(false);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [refreshHistoryAndSystem]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(STORAGE_KEY_LABELS, JSON.stringify(labelFeatures));
+      } catch {
+        // Ignore storage quota issues
+      }
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [labelFeatures]);
+
+  useEffect(() => {
+    if (!retrainJobId) return undefined;
+    let closed = false;
+    let terminalHandled = false;
+    let pollTimer = null;
+
+    const handleTerminal = (res) => {
+      if (closed || terminalHandled) return;
+      if (res.status === "SUCCESS" || res.status === "CANCELLED" || res.status === "FAILED") {
+        terminalHandled = true;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        setRetrainJobId(null);
+        setActiveOverlay(null);
+        setActiveOverlayKind("none");
+        refreshHistoryAndSystem();
+        refreshTrainStats();
+        const miou = res.result?.best_val_miou ?? res.best_val_miou ?? 0;
+        const miouPct = Math.round(Number(miou) * 1000) / 10;
+        if (res.status === "SUCCESS") {
+          const stopNote = res.result?.early_stopped_patience
+            ? ` (Early Stop tại ep ${res.result?.best_epoch || "?"})`
+            : "";
+          setLabelFeedback({
+            tone: "info",
+            text: `Huấn luyện hoàn tất${stopNote} & xuất ONNX — Best mIoU ${miouPct}%.`,
+          });
+        } else if (res.status === "CANCELLED") {
+          setLabelFeedback({
+            tone: "running",
+            text: `Đã dừng an toàn (Kill Switch) — vẫn bảo toàn trọng số tốt nhất (mIoU ${miouPct}%) & ONNX.`,
+          });
+        } else {
+          setLabelFeedback({ tone: "error", text: `Lỗi huấn luyện: ${res.error || "Failed"}` });
+        }
+      }
+    };
+
+    let ws = null;
+    try {
+      ws = new WebSocket(getTrainWebSocketUrl(retrainJobId));
+      ws.onmessage = (evt) => {
+        if (closed) return;
+        try {
+          const data = JSON.parse(evt.data);
+          setRetrainStatus(data);
+          handleTerminal(data);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+      ws.onerror = () => {
+        if (!pollTimer && !closed && !terminalHandled) {
+          pollTimer = setInterval(async () => {
+            try {
+              const res = await fetchRetrainStatus(retrainJobId);
+              if (!closed) {
+                setRetrainStatus(res);
+                handleTerminal(res);
+              }
+            } catch {
+              // Keep retrying until resolved
+            }
+          }, 3000);
+        }
+      };
+      ws.onclose = () => {
+        if (!pollTimer && !closed && !terminalHandled) {
+          pollTimer = setInterval(async () => {
+            try {
+              const res = await fetchRetrainStatus(retrainJobId);
+              if (!closed) {
+                setRetrainStatus(res);
+                handleTerminal(res);
+              }
+            } catch {
+              // Ignore
+            }
+          }, 3000);
+        }
+      };
+    } catch {
+      pollTimer = setInterval(async () => {
+        try {
+          const res = await fetchRetrainStatus(retrainJobId);
+          if (!closed) {
+            setRetrainStatus(res);
+            handleTerminal(res);
+          }
+        } catch {
+          setRetrainJobId(null);
+        }
+      }, 2500);
+    }
+
+    return () => {
+      closed = true;
+      if (ws && ws.readyState < 2) ws.close();
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [retrainJobId, refreshHistoryAndSystem]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    if (retrainJobId && retrainStatus) {
+      const pct = retrainStatus.progress_pct ?? 10;
+      const miouTxt =
+        retrainStatus.val_miou != null ? ` • mIoU ${Math.round(Number(retrainStatus.val_miou) * 1000) / 10}%` : "";
+      document.title = `[${pct}%${miouTxt}] Đang train U-Net — Tràm Chim`;
+    } else {
+      document.title = "NLCNPM23CS-28 — VQG Tràm Chim WebGIS";
+    }
+    return undefined;
+  }, [retrainJobId, retrainStatus]);
+
+  useEffect(() => {
+    if (!taskId) return undefined;
+    let cancelled = false;
+
+    const timer = setInterval(async () => {
+      try {
+        const data = await fetchTaskStatus(taskId);
+        if (cancelled) return;
+        setProgressPct(data.progress_pct ?? 10);
+        setProgressLabel(data.progress_label || data.status);
+        setStatus(`Trạng thái: ${data.status}`);
+        setStatusTone("running");
+
+        if (data.status === "SUCCESS") {
+          setCompareData(null);
+          setSummaryStats(data.summary_stats || null);
+          setResultUrls({
+            geojson: data.result_geojson_url,
+            tiff: data.result_tiff_url,
+            composite: data.result_composite_url || `/api/results/${data.task_id}/composite.tif`,
+          });
+          if (data.result_geojson_url) {
+            const res = await fetch(data.result_geojson_url);
+            if (!cancelled) {
+              setDensityGeojson(res.ok ? await res.json() : null);
+            }
+          } else {
+            setDensityGeojson(null);
+          }
+          if (cancelled) return;
+          setFocusTrigger((n) => n + 1);
+          setProgressPct(100);
+          setProgressLabel("Hoàn tất");
+          setStatus("Hoàn tất phân tích");
+          setStatusTone("info");
+          setIsLoading(false);
+          setTaskId(null);
+          refreshHistoryAndSystem();
+        } else if (data.status === "FAILED") {
+          setStatus(`Lỗi: ${data.error_message || "Task failed"}`);
+          setStatusTone("error");
+          setIsLoading(false);
+          setTaskId(null);
+          refreshHistoryAndSystem();
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setStatus(`Lỗi polling: ${err.message}`);
+        setStatusTone("error");
+        setIsLoading(false);
+        setTaskId(null);
+      }
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [taskId, refreshHistoryAndSystem]);
+
+  const handleAnalyze = async () => {
+    if (!startDate || !endDate || endDate < startDate) {
+      setStatus("Ngày kết thúc phải lớn hơn hoặc bằng ngày bắt đầu.");
+      setStatusTone("error");
+      return;
+    }
+    setIsLoading(true);
+    setCompareData(null);
+    setSummaryStats(null);
+    setResultUrls(null);
+    setProgressPct(5);
+    setProgressLabel("Đang gửi yêu cầu...");
+    setStatus("Đang gửi yêu cầu phân tích...");
+    setStatusTone("running");
+    try {
+      const res = await submitPrediction({
+        aoiGeojson,
+        startDate,
+        endDate,
+        modelMode,
+      });
+      setTaskId(res.task_id);
+      setActiveTaskId(res.task_id);
+      setStatus(`Đã tạo task ${res.task_id.slice(0, 8)}... (${res.status})`);
+      refreshHistoryAndSystem();
+    } catch (err) {
+      setStatus(`Không thể gửi yêu cầu: ${err.message}`);
+      setStatusTone("error");
+      setIsLoading(false);
+    }
+  };
+
+  const pushUndoSnapshot = useCallback((snapshot) => {
+    const nextStack = [...undoStackRef.current.slice(-29), snapshot];
+    undoStackRef.current = nextStack;
+    setUndoDepth(nextStack.length);
+  }, []);
+
+  const commitLabelFeatures = useCallback(
+    (updaterOrNext) => {
+      const cur = labelFeaturesRef.current;
+      const next = typeof updaterOrNext === "function" ? updaterOrNext(cur) : updaterOrNext;
+      pushUndoSnapshot(cur);
+      labelFeaturesRef.current = next;
+      setLabelFeatures(next);
+      setMaskDirty(next.length > 0);
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleSelectLabelFeature = useCallback((nextId) => {
+    setSelectedLabelId(nextId);
+    if (!nextId || inspectTargetRef.current.featureId !== nextId) {
+      inspectSeqRef.current += 1;
+      inspectTargetRef.current = { kind: "probe", featureId: null };
+      setInspectLoading(false);
+      setInspectResult(null);
+    }
+  }, []);
+
+  const handleUndoLabelAction = useCallback(() => {
+    if (
+      (drawTarget === "aoi" ||
+        (drawTarget === "label" && (labelTool === "poly" || labelTool === "line"))) &&
+      draftCoords.length > 0
+    ) {
+      setDraftCoords((prev) => prev.slice(0, -1));
+      return;
+    }
+    if (undoStackRef.current.length === 0) return;
+    const prevSnapshot = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    setUndoDepth(undoStackRef.current.length);
+    labelFeaturesRef.current = prevSnapshot;
+    setLabelFeatures(prevSnapshot);
+    if (prevSnapshot.length === 0) {
+      setMaskDirty(false);
+    }
+    if (selectedLabelId && !prevSnapshot.some((f) => f.id === selectedLabelId)) {
+      setSelectedLabelId(null);
+    }
+    if (inspectTargetRef.current.featureId && !prevSnapshot.some((f) => f.id === inspectTargetRef.current.featureId)) {
+      inspectSeqRef.current += 1;
+      inspectTargetRef.current = { kind: "probe", featureId: null };
+      setInspectLoading(false);
+      setInspectResult(null);
+    }
+    setLabelFeedback({ tone: "info", text: "Đã hoàn tác thao tác nhãn gần nhất (Z / Ctrl+Z)." });
+  }, [drawTarget, labelTool, draftCoords.length, selectedLabelId]);
+
+  const handleStartDrawing = () => {
+    setDraftCoords([]);
+    setViewMode("2d");
+    setDrawTarget("aoi");
+    setStatus("Đang vẽ AOI mới trên bản đồ...");
+    setStatusTone("info");
+  };
+
+  const ensureS2RefMetaLoaded = useCallback(async () => {
+    if (s2RefMeta) return s2RefMeta;
+    if (s2MetaPromiseRef.current) return s2MetaPromiseRef.current;
+    const req = (async () => {
+      try {
+        const meta = await fetchS2ReferenceMeta();
+        setS2RefMeta(meta);
+        [meta?.false_url, meta?.rgb_url].filter(Boolean).forEach((url) => {
+          const img = new window.Image();
+          img.decoding = "async";
+          img.src = url;
+          img.decode?.().catch(() => {});
+        });
+        return meta;
+      } catch (err) {
+        setLabelFeedback({ tone: "error", text: `Chưa tải được ảnh Sentinel-2 2025: ${err.message}` });
+        return null;
+      } finally {
+        s2MetaPromiseRef.current = null;
+      }
+    })();
+    s2MetaPromiseRef.current = req;
+    return req;
+  }, [s2RefMeta]);
+
+  const handleSelectS2Ref = useCallback(
+    async (kind) => {
+      setS2RefKind(kind);
+      if (kind === "none") return;
+      const meta = await ensureS2RefMetaLoaded();
+      if (!meta) {
+        setS2RefKind("none");
+      }
+    },
+    [ensureS2RefMetaLoaded]
+  );
+
+  const stopPeekingRgb = useCallback(() => {
+    if (peekCleanupRef.current) {
+      peekCleanupRef.current();
+      peekCleanupRef.current = null;
+    }
+    setIsPeekingRgb(false);
+  }, []);
+
+  const startPeekingRgb = useCallback(() => {
+    ensureS2RefMetaLoaded();
+    setIsPeekingRgb(true);
+    if (!peekCleanupRef.current) {
+      const release = () => stopPeekingRgb();
+      window.addEventListener("pointerup", release);
+      window.addEventListener("pointercancel", release);
+      window.addEventListener("blur", release);
+      peekCleanupRef.current = () => {
+        window.removeEventListener("pointerup", release);
+        window.removeEventListener("pointercancel", release);
+        window.removeEventListener("blur", release);
+      };
+    }
+  }, [ensureS2RefMetaLoaded, stopPeekingRgb]);
+
+  useEffect(() => () => stopPeekingRgb(), [stopPeekingRgb]);
+
+  const handleStartLabelDrawing = (toolOverride = null) => {
+    const nextTool = typeof toolOverride === "string" ? toolOverride : labelTool || "rect";
+    setDraftCoords([]);
+    setViewMode("2d");
+    setLabelTool(nextTool);
+    setDrawTarget("label");
+    setShowWebLabels(true);
+    if (s2RefKind !== "false") {
+      handleSelectS2Ref("false");
+    }
+    const meta = getLabelClassMeta(selectedLabelClass);
+    const toolLabel = {
+      rect: "Kéo khung chữ nhật",
+      lasso: "Kéo tự do (Lasso)",
+      poly: "Chấm đỉnh đa giác",
+      line: `Vẽ Đường (buffer rộng ${lineBufferM * 2}m)`,
+      wand: "Đũa thần 1-click",
+      probe: "Soi màu nhận diện AI",
+      cluster: `Chạm mồi màu K-Means (k=${clusterK})`,
+      edit: "Chọn & kéo sửa đỉnh",
+    }[nextTool];
+    setStatus(`Mini QGIS (${toolLabel}) • B8-B4-B3: lớp ${meta.id} — ${meta.name}`);
+    setStatusTone("info");
+  };
+
+  const handleAddDraftPoint = (coord) => {
+    setDraftCoords((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && Math.abs(last[0] - coord[0]) < 1e-6 && Math.abs(last[1] - coord[1]) < 1e-6) {
+        return prev;
+      }
+      return [...prev, coord];
+    });
+  };
+
+  const handleUndoDraftPoint = () => {
+    setDraftCoords((prev) => prev.slice(0, -1));
+  };
+
+  const runFeatureInspect = useCallback(async (geometry, bufferM, selectedClassId, targetInfo) => {
+    if (!geometry) return;
+    const seq = (inspectSeqRef.current += 1);
+    inspectTargetRef.current = targetInfo;
+    setInspectLoading(true);
+    try {
+      const res = await inspectWebLabel({ geometry, bufferM, selectedClassId });
+      if (seq === inspectSeqRef.current) {
+        setInspectResult(res);
+      }
+    } catch {
+      // Non-blocking diagnostic; keep labeling flow uninterrupted
+    } finally {
+      if (seq === inspectSeqRef.current) {
+        setInspectLoading(false);
+      }
+    }
+  }, []);
+
+  const handleInspectFeature = useCallback(
+    (feat) => {
+      if (!feat?.geometry) return;
+      const isLine = feat.geometry.type === "LineString";
+      const buf = isLine ? Number(feat.properties?.buffer_m || 10) : null;
+      const cid = Number(feat.properties?.class_id || 1);
+      runFeatureInspect(feat.geometry, buf, cid, { kind: "feature", featureId: feat.id });
+    },
+    [runFeatureInspect]
+  );
+
+  const handleProbeColorClick = useCallback(
+    (coord) => {
+      const seq = (inspectSeqRef.current += 1);
+      inspectTargetRef.current = { kind: "probe", featureId: null };
+      setSelectedLabelId(null);
+      setInspectLoading(true);
+      inspectWebLabel({
+        geometry: { type: "Point", coordinates: coord },
+        bufferM: 15,
+        selectedClassId: Number(selectedLabelClass),
+      })
+        .then((res) => {
+          if (seq !== inspectSeqRef.current) return;
+          const sugCid = Number(res?.suggested_class_id || res?.suggestions?.[0]?.class_id || 0);
+          if (sugCid >= 1 && sugCid <= 7) {
+            setSelectedLabelClass(sugCid);
+            const sugMeta = getLabelClassMeta(sugCid);
+            const topConf = res?.suggestions?.[0]?.confidence;
+            setStatus(
+              `AI gợi ý & tự chọn lớp ${sugCid}: ${sugMeta.name}${topConf != null ? ` (${topConf}%)` : ""} — bấm Xác nhận hoặc vẽ ngay.`
+            );
+          } else {
+            setStatus(res.summary_vi || "Đã nhận diện phổ Sentinel-2");
+          }
+          setInspectResult(res);
+          setStatusTone("info");
+        })
+        .catch((err) => {
+          if (seq !== inspectSeqRef.current) return;
+          setLabelFeedback({ tone: "error", text: `Lỗi soi phổ AI: ${err.message}` });
+        })
+        .finally(() => {
+          if (seq === inspectSeqRef.current) {
+            setInspectLoading(false);
+          }
+        });
+    },
+    [selectedLabelClass]
+  );
+
+  const handleCompleteLabelRing = useCallback(
+    (ring, extraProps = {}) => {
+      if (!Array.isArray(ring) || ring.length < 4) return false;
+      const metrics = computePolygonMetrics(ring);
+      if (metrics.areaM2 < MIN_LABEL_AREA_M2) {
+        setLabelFeedback({
+          tone: "error",
+          text: `Từ chối Điểm ảnh lai: vùng vừa vẽ chỉ ${metrics.areaM2} m² (< ${MIN_LABEL_AREA_M2} m²). Hãy bỏ qua (lớp 0), khoanh lõi >= 400 m² hoặc dùng 'Đường' cho kênh/đê hẹp.`,
+        });
+        setStatusTone("error");
+        setStatus(`Từ chối vùng ${metrics.areaM2} m² (Mixed Pixel)`);
+        return false;
+      }
+      if (hasSelfIntersection(ring)) {
+        setLabelFeedback({
+          tone: "error",
+          text: "Đa giác bị tự cắt cạnh — hãy vẽ lại đường bao không giao cắt.",
+        });
+        setStatus("Đa giác bị tự cắt cạnh");
+        setStatusTone("error");
+        return false;
+      }
+      const clsId = Number(selectedLabelClass);
+      const meta = getLabelClassMeta(clsId);
+      const newFeat = {
+        id: `lbl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: "Feature",
+        properties: {
+          class_id: clsId,
+          area_m2: metrics.areaM2,
+          source: extraProps.source || "manual",
+        },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      };
+      commitLabelFeatures((prev) => [...prev, newFeat]);
+      setSelectedLabelId(newFeat.id);
+      const isSmallWarn = metrics.areaM2 < RECOMMENDED_MIN_AREA_M2;
+      setLabelFeedback({
+        tone: isSmallWarn ? "running" : "info",
+        text: isSmallWarn
+          ? `Đã thêm lớp ${meta.id} (${metrics.areaM2} m² < 400 m²): cẩn thận Điểm ảnh lai — ưu tiên khoanh lõi rộng hơn hoặc gán lớp 0.`
+          : `Đã thêm nhãn lớp ${meta.id} (${meta.name}) • ${metrics.areaM2.toLocaleString()} m² (~${metrics.pixels10m} px).`,
+      });
+      setStatus(`Đã thêm lớp ${meta.id}: ${metrics.areaM2} m² (${metrics.pixels10m} px)`);
+      setStatusTone("info");
+      if (autoInspectEnabled) {
+        runFeatureInspect(newFeat.geometry, null, clsId, { kind: "feature", featureId: newFeat.id });
+      }
+      return true;
+    },
+    [autoInspectEnabled, commitLabelFeatures, runFeatureInspect, selectedLabelClass]
+  );
+
+  const handleCompleteLabelLine = useCallback(
+    (coords, extraProps = {}) => {
+      if (!Array.isArray(coords) || coords.length < 2) return false;
+      const lenM = computeLineLengthM(coords);
+      if (lenM < 15) {
+        setLabelFeedback({
+          tone: "error",
+          text: `Đoạn đường chỉ dài ${lenM}m (< 15m). Hãy chấm dọc theo lòng kênh/đê dài tối thiểu 15–20m.`,
+        });
+        return false;
+      }
+      const clsId = Number(selectedLabelClass);
+      const meta = getLabelClassMeta(clsId);
+      const areaM2 = Math.round(lenM * lineBufferM * 2);
+      const newFeat = {
+        id: `line-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: "Feature",
+        properties: {
+          class_id: clsId,
+          buffer_m: lineBufferM,
+          length_m: lenM,
+          area_m2: areaM2,
+          source: extraProps.source || "draw_line",
+        },
+        geometry: { type: "LineString", coordinates: coords },
+      };
+      commitLabelFeatures((prev) => [...prev, newFeat]);
+      setSelectedLabelId(newFeat.id);
+      setLabelFeedback({
+        tone: "info",
+        text: `Đã vẽ Đường lớp ${meta.id} (${meta.name}): dài ${lenM}m, tự đệm rộng ${lineBufferM * 2}m (~${areaM2.toLocaleString()} m²).`,
+      });
+      if (autoInspectEnabled) {
+        runFeatureInspect(newFeat.geometry, lineBufferM, clsId, { kind: "feature", featureId: newFeat.id });
+      }
+      return true;
+    },
+    [autoInspectEnabled, commitLabelFeatures, lineBufferM, runFeatureInspect, selectedLabelClass]
+  );
+
+  const handleFinishDrawing = useCallback(() => {
+    if (drawTarget === "label" && labelTool === "line") {
+      if (draftCoords.length < 2) return;
+      if (handleCompleteLabelLine(draftCoords, { source: "draw_line" })) {
+        setDraftCoords([]);
+      }
+      return;
+    }
+    if (draftCoords.length < 3) return;
+    if (hasSelfIntersection(draftCoords)) {
+      setStatus("Đa giác bị tự cắt cạnh — bấm Hoàn tác để sửa đỉnh cuối trước khi chốt.");
+      setStatusTone("error");
+      return;
+    }
+    const ring = [...draftCoords, draftCoords[0]];
+    if (drawTarget === "label") {
+      if (handleCompleteLabelRing(ring, { source: "draw_poly" })) {
+        setDraftCoords([]);
+      }
+      return;
+    }
+
+    const metrics = computePolygonMetrics(ring);
+    if (metrics.areaM2 < 5000) {
+      setStatus(`Vùng AOI quá nhỏ (${Math.round(metrics.areaM2)} m² < 0.5 ha). Hãy khoanh vùng tối thiểu 0.5 ha (~70×70m).`);
+      setStatusTone("error");
+      return;
+    }
+    setAoiGeojson({ type: "Polygon", coordinates: [ring] });
+    setDraftCoords([]);
+    setDrawTarget(null);
+    setStatus(`Đã cập nhật AOI (${draftCoords.length} đỉnh • ${(metrics.areaM2 / 10000).toFixed(1)} ha)`);
+    setStatusTone("info");
+  }, [draftCoords, drawTarget, handleCompleteLabelLine, handleCompleteLabelRing, labelTool]);
+
+  const handleCancelDrawing = () => {
+    setDraftCoords([]);
+    setSelectedLabelId(null);
+    setDrawTarget(null);
+    setStatus("Đã dừng chế độ vẽ");
+    setStatusTone("info");
+  };
+
+  const handleSelectAoiPreset = (preset) => {
+    setAoiGeojson(preset.geojson);
+    setDraftCoords([]);
+    setDrawTarget(null);
+    setCompareData(null);
+    setFocusTrigger((n) => n + 1);
+    setStatus(`Đã chọn vùng: ${preset.label}`);
+    setStatusTone("info");
+  };
+
+  const handleUploadAoiFile = async (file) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const poly = extractPolygonGeometry(parsed);
+      if (!poly) {
+        throw new Error("File không chứa GeoJSON Polygon hợp lệ.");
+      }
+      setAoiGeojson(poly);
+      setCompareData(null);
+      setFocusTrigger((n) => n + 1);
+      setStatus(`Đã nạp AOI từ file ${file.name}`);
+      setStatusTone("info");
+    } catch (err) {
+      setStatus(`Lỗi đọc file GeoJSON: ${err.message}`);
+      setStatusTone("error");
+    }
+  };
+
+  const handleSelectHistoryTask = async (item) => {
+    const seq = (historyLoadSeqRef.current += 1);
+    setCompareData(null);
+    setActiveTaskId(item.task_id);
+    if (item.aoi_geojson) setAoiGeojson(item.aoi_geojson);
+    if (item.start_date) setStartDate(item.start_date);
+    if (item.end_date) setEndDate(item.end_date);
+    setSummaryStats(item.summary_stats || null);
+    setResultUrls(
+      item.result_geojson_url || item.result_tiff_url
+        ? {
+            geojson: item.result_geojson_url,
+            tiff: item.result_tiff_url,
+            composite: item.result_composite_url || `/api/results/${item.task_id}/composite.tif`,
+          }
+        : null
+    );
+
+    if (item.status === "SUCCESS" && item.result_geojson_url) {
+      try {
+        const res = await fetch(item.result_geojson_url);
+        if (seq !== historyLoadSeqRef.current) return;
+        setDensityGeojson(res.ok ? await res.json() : null);
+        setFocusTrigger((n) => n + 1);
+        setStatus(`Đang xem kết quả ${item.start_date} → ${item.end_date}`);
+        setStatusTone("info");
+      } catch (err) {
+        if (seq !== historyLoadSeqRef.current) return;
+        setDensityGeojson(null);
+        setStatus(`Không tải được GeoJSON: ${err.message}`);
+        setStatusTone("error");
+      }
+    } else if (item.status === "FAILED") {
+      setDensityGeojson(null);
+      setStatus(`Lỗi: ${item.error_message || "Task failed"}`);
+      setStatusTone("error");
+    } else {
+      setTaskId(item.task_id);
+      setIsLoading(true);
+      setStatus(`Trạng thái: ${item.status}`);
+      setStatusTone("running");
+    }
+  };
+
+  const handleDeleteHistoryTask = async (idToDelete) => {
+    try {
+      await deleteTask(idToDelete);
+      if (activeTaskId === idToDelete) {
+        setActiveTaskId(null);
+        setSummaryStats(null);
+        setResultUrls(null);
+        setDensityGeojson(null);
+      }
+      setCompareData((prev) =>
+        prev?.base_task?.task_id === idToDelete || prev?.target_task?.task_id === idToDelete ? null : prev
+      );
+      setStatus("Đã xóa tác vụ khỏi lịch sử");
+      setStatusTone("info");
+      refreshHistoryAndSystem();
+    } catch (err) {
+      setStatus(`Không thể xóa tác vụ: ${err.message}`);
+      setStatusTone("error");
+    }
+  };
+
+  const handleCompareTasks = async (baseId, targetId) => {
+    try {
+      setStatus("Đang tính biến động giữa 2 kỳ...");
+      setStatusTone("running");
+      const result = await compareTasks(baseId, targetId);
+      setCompareData(result);
+      setFocusTrigger((n) => n + 1);
+      setStatus(
+        `So sánh ${result.base_task.start_date} → ${result.target_task.start_date} (${result.summary.total_cells} ô lưới)`
+      );
+      setStatusTone("info");
+    } catch (err) {
+      setStatus(`Lỗi so sánh: ${err.message}`);
+      setStatusTone("error");
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!densityGeojson?.features?.length) return;
+    const rows = [["cell_index", "melaleuca_pct", "density_class", "centroid_lon", "centroid_lat"]];
+    densityGeojson.features.forEach((feat, idx) => {
+      const ring = feat.geometry?.coordinates?.[0] || [];
+      const count = Math.max(1, ring.length - 1);
+      let sumLon = 0;
+      let sumLat = 0;
+      for (let i = 0; i < count; i += 1) {
+        sumLon += ring[i]?.[0] || 0;
+        sumLat += ring[i]?.[1] || 0;
+      }
+      rows.push([
+        idx + 1,
+        feat.properties?.melaleuca_pct ?? 0,
+        `"${feat.properties?.density_class || ""}"`,
+        (sumLon / count).toFixed(6),
+        (sumLat / count).toFixed(6),
+      ]);
+    });
+    const csv = `\uFEFF${rows.map((r) => r.join(",")).join("\n")}`;
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `tramchim_density_${startDate}_${endDate}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCancelTask = async () => {
+    if (!taskId) return;
+    try {
+      await cancelTask(taskId);
+      setIsLoading(false);
+      setTaskId(null);
+      setProgressPct(0);
+      setProgressLabel("");
+      setStatus("Đã hủy tác vụ theo yêu cầu.");
+      setStatusTone("info");
+      refreshHistoryAndSystem();
+    } catch (err) {
+      setStatus(`Không hủy được tác vụ: ${err.message}`);
+      setStatusTone("error");
+    }
+  };
+
+  const handleDeleteLabelFeature = useCallback(
+    (idToDelete) => {
+      commitLabelFeatures((prev) => prev.filter((f) => f.id !== idToDelete));
+      if (selectedLabelId === idToDelete) setSelectedLabelId(null);
+      if (inspectTargetRef.current.featureId === idToDelete) {
+        inspectSeqRef.current += 1;
+        inspectTargetRef.current = { kind: "probe", featureId: null };
+        setInspectLoading(false);
+        setInspectResult(null);
+      }
+    },
+    [commitLabelFeatures, selectedLabelId]
+  );
+
+  const handleChangeLabelFeatureClass = useCallback(
+    (idToUpdate, newClassId) => {
+      const cid = Number(newClassId);
+      commitLabelFeatures((prev) =>
+        prev.map((f) => (f.id === idToUpdate ? { ...f, properties: { ...f.properties, class_id: cid } } : f))
+      );
+      if (inspectTargetRef.current.kind === "feature" && inspectTargetRef.current.featureId === idToUpdate) {
+        setInspectResult((prev) => {
+          if (!prev?.suggestions?.length) return prev;
+          const top1 = prev.suggestions[0];
+          const top2 = prev.suggestions[1];
+          const sel = prev.suggestions.find((s) => Number(s.class_id) === cid);
+          const selConf = sel ? Number(sel.confidence) : 0;
+          let nextVerdict = "uncertain";
+          if (cid === Number(top1.class_id) && (!top2 || top1.confidence - top2.confidence >= 12)) {
+            nextVerdict = "match";
+          } else if (cid !== Number(top1.class_id) && top1.confidence - selConf >= 18) {
+            nextVerdict = "mismatch";
+          }
+          return { ...prev, verdict: nextVerdict };
+        });
+      }
+    },
+    [commitLabelFeatures]
+  );
+
+  const handleChangeLineWidth = useCallback(
+    (idToUpdate, nextRadiusM) => {
+      const r = Number(nextRadiusM) || 5;
+      commitLabelFeatures((prev) =>
+        prev.map((f) => {
+          if (f.id !== idToUpdate || f.geometry?.type !== "LineString") return f;
+          const lenM = computeLineLengthM(f.geometry.coordinates);
+          return {
+            ...f,
+            properties: { ...f.properties, buffer_m: r, length_m: lenM, area_m2: Math.round(lenM * r * 2) },
+          };
+        })
+      );
+    },
+    [commitLabelFeatures]
+  );
+
+  const handleApplyInspectClass = useCallback(
+    (classId) => {
+      const cid = Number(classId);
+      setSelectedLabelClass(cid);
+      const target = inspectTargetRef.current;
+      const fid = target.kind === "feature" ? target.featureId || selectedLabelId : null;
+      if (fid) {
+        handleChangeLabelFeatureClass(fid, cid);
+        setInspectResult((prev) => (prev ? { ...prev, verdict: "match" } : null));
+      } else {
+        setInspectResult(null);
+      }
+      const meta = getLabelClassMeta(cid);
+      setStatus(`Đã áp dụng gợi ý AI: lớp ${meta.id} — ${meta.name}`);
+      setStatusTone("info");
+    },
+    [handleChangeLabelFeatureClass, selectedLabelId]
+  );
+
+  const handleBeginLabelEdit = useCallback(() => {
+    pushUndoSnapshot(labelFeaturesRef.current);
+  }, [pushUndoSnapshot]);
+
+  const handleCloneLabelFeature = useCallback(
+    (idToClone, dxM = 25, dyM = -25) => {
+      const target = labelFeaturesRef.current.find((f) => f.id === idToClone);
+      if (!target?.geometry) return null;
+      const clonedGeom = shiftGeometryByMeters(target.geometry, dxM, dyM);
+      const cloneId = `lbl-clone-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const clonedFeat = {
+        ...target,
+        id: cloneId,
+        properties: {
+          ...(target.properties || {}),
+          source: "clone",
+        },
+        geometry: clonedGeom,
+      };
+      commitLabelFeatures((prev) => [...prev, clonedFeat]);
+      setSelectedLabelId(cloneId);
+      setDrawTarget("label");
+      setLabelTool("edit");
+      setShowWebLabels(true);
+      const meta = getLabelClassMeta(Number(clonedFeat.properties?.class_id || 1));
+      setLabelFeedback({
+        tone: "info",
+        text: `Đã nhân bản vùng lớp ${meta.id} (${meta.name}). Dùng phím mũi tên (10m) hoặc kéo để căn vị trí mới.`,
+      });
+      return cloneId;
+    },
+    [commitLabelFeatures]
+  );
+
+  const handleUpdateLabelFeatureRing = useCallback((idToUpdate, nextCoords, geomType = "Polygon") => {
+    setMaskDirty(true);
+    setLabelFeatures((prev) =>
+      prev.map((f) => {
+        if (f.id !== idToUpdate) return f;
+        if (geomType === "LineString" || f.geometry?.type === "LineString") {
+          const lenM = computeLineLengthM(nextCoords);
+          const buf = Number(f.properties?.buffer_m || 10);
+          return {
+            ...f,
+            properties: { ...f.properties, length_m: lenM, area_m2: Math.round(lenM * buf * 2) },
+            geometry: { type: "LineString", coordinates: nextCoords },
+          };
+        }
+        const metrics = computePolygonMetrics(nextCoords);
+        return {
+          ...f,
+          properties: { ...f.properties, area_m2: metrics.areaM2 },
+          geometry: { type: "Polygon", coordinates: [nextCoords] },
+        };
+      })
+    );
+  }, []);
+
+  const handleNudgeSelectedFeature = useCallback(
+    (idToNudge, dxM, dyM, pushUndo = true) => {
+      if (!idToNudge || (!dxM && !dyM)) return;
+      const target = labelFeaturesRef.current.find((f) => f.id === idToNudge);
+      if (!target?.geometry) return;
+      const shiftedGeom = shiftGeometryByMeters(target.geometry, dxM, dyM);
+      if (shiftedGeom.type === "Polygon" && shiftedGeom.coordinates?.[0]) {
+        if (pushUndo) handleBeginLabelEdit();
+        handleUpdateLabelFeatureRing(idToNudge, shiftedGeom.coordinates[0], "Polygon");
+      } else if (shiftedGeom.type === "LineString" && shiftedGeom.coordinates) {
+        if (pushUndo) handleBeginLabelEdit();
+        handleUpdateLabelFeatureRing(idToNudge, shiftedGeom.coordinates, "LineString");
+      }
+    },
+    [handleBeginLabelEdit, handleUpdateLabelFeatureRing]
+  );
+
+  const handleClearLabels = async () => {
+    commitLabelFeatures([]);
+    setMaskDirty(false);
+    setSelectedLabelId(null);
+    inspectSeqRef.current += 1;
+    inspectTargetRef.current = { kind: "probe", featureId: null };
+    setInspectLoading(false);
+    setInspectResult(null);
+    setLabelFeedback(null);
+    setServerDiagnostics([]);
+    try {
+      await clearWebLabels();
+      refreshTrainStats();
+    } catch {
+      // Ignore if backend unavailable
+    }
+  };
+
+  const handleShrinkLabelCore = useCallback(
+    (idToShrink) => {
+      const target = labelFeaturesRef.current.find((f) => f.id === idToShrink);
+      const ring = target?.geometry?.type === "Polygon" ? target.geometry.coordinates?.[0] : null;
+      if (!ring) return;
+      const res = shrinkPolygonToCore(ring, 10);
+      if (!res) {
+        setLabelFeedback({
+          tone: "error",
+          text: `Vùng nhãn quá nhỏ để thu lõi -10m (cần giữ ≥ ${RECOMMENDED_MIN_AREA_M2} m² và không tự cắt).`,
+        });
+        return;
+      }
+      handleBeginLabelEdit();
+      handleUpdateLabelFeatureRing(idToShrink, res.ring, "Polygon");
+      setLabelFeedback({
+        tone: "info",
+        text: `Đã thu gọn lõi -10m (còn ${res.areaM2} m²), loại bỏ pixel rìa pha tạp.`,
+      });
+    },
+    [handleBeginLabelEdit, handleUpdateLabelFeatureRing]
+  );
+
+  const handleFocusCoord = useCallback((lng, lat, zoom = 15.5) => {
+    const x = Number(lng);
+    const y = Number(lat);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    setFlyToRequest({ lng: x, lat: y, zoom, ts: Date.now() });
+  }, []);
+
+  const handleFocusLabelFeature = useCallback(
+    (feat) => {
+      const center = getFeatureCenterLngLat(feat);
+      if (center) {
+        handleFocusCoord(center[0], center[1], 15.5);
+      }
+    },
+    [handleFocusCoord]
+  );
+
+  const handleToggleActiveOverlay = useCallback(
+    async (kind) => {
+      if (kind === "none" || activeOverlayKind === kind) {
+        setActiveOverlayKind("none");
+        return;
+      }
+      setIsOverlayLoading(true);
+      try {
+        const res = await generateActiveOverlay({ bounds: mapBoundsRef.current });
+        const stamp = Date.now();
+        setActiveOverlay({
+          predUrl: res.pred_url ? `${res.pred_url}?t=${stamp}` : null,
+          uncertaintyUrl: res.uncertainty_url ? `${res.uncertainty_url}?t=${stamp}` : null,
+          bounds: res.bounds,
+          hotspots: res.hotspots || [],
+          model: res.model,
+          mean_confidence_pct: res.mean_confidence_pct,
+          low_conf_share_pct: res.low_conf_share_pct,
+        });
+        setActiveOverlayKind(kind);
+        setLabelFeedback({
+          tone: "info",
+          text:
+            kind === "pred"
+              ? `AI vừa soi khung nhìn 10m (${res.model}) — Độ tin cậy TB ${res.mean_confidence_pct}%.`
+              : `Active Learning: ${res.low_conf_share_pct}% pixel ranh giới có margin thấp (${(res.hotspots || []).length} điểm nóng).`,
+        });
+      } catch (err) {
+        setLabelFeedback({ tone: "error", text: `Lỗi soi AI khung nhìn: ${err.message}` });
+      } finally {
+        setIsOverlayLoading(false);
+      }
+    },
+    [activeOverlayKind]
+  );
+
+  const handleRollbackModel = useCallback(async () => {
+    setIsRollingBack(true);
+    try {
+      await rollbackModelCheckpoint();
+      setActiveOverlay(null);
+      setActiveOverlayKind("none");
+      await refreshHistoryAndSystem();
+      setLabelFeedback({
+        tone: "info",
+        text: "Đã hoàn nguyên trọng số U-Net + ONNX về bản sao lưu (.bak) trước đó.",
+      });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi hoàn nguyên model: ${err.message}` });
+    } finally {
+      setIsRollingBack(false);
+    }
+  }, [refreshHistoryAndSystem]);
+
+  const handlePreflightCheck = useCallback(async () => {
+    setIsPreflighting(true);
+    try {
+      const res = await preflightScenes({ aoiGeojson, startDate, endDate });
+      setPreflightInfo(res);
+    } catch (err) {
+      setPreflightInfo({
+        s2_scenes: 0,
+        s1_scenes: 0,
+        flood_season: false,
+        recommendation: `Không kiểm tra được GEE: ${err.message}`,
+      });
+    } finally {
+      setIsPreflighting(false);
+    }
+  }, [aoiGeojson, startDate, endDate]);
+
+  useEffect(() => {
+    setPreflightInfo(null);
+  }, [aoiGeojson, startDate, endDate]);
+
+  const handleClearAutoSeedLabels = () => {
+    const manualOnly = labelFeaturesRef.current.filter((f) => {
+      const src = f.properties?.source;
+      return src !== "ai_prelabel" && src !== "kmeans_cluster";
+    });
+    const removed = labelFeaturesRef.current.length - manualOnly.length;
+    if (removed === 0) return;
+    commitLabelFeatures(manualOnly);
+    setSelectedLabelId((prev) =>
+      manualOnly.some((f) => f.id === prev) ? prev : null
+    );
+    if (
+      inspectTargetRef.current.featureId &&
+      !manualOnly.some((f) => f.id === inspectTargetRef.current.featureId)
+    ) {
+      inspectSeqRef.current += 1;
+      inspectTargetRef.current = { kind: "probe", featureId: null };
+      setInspectLoading(false);
+      setInspectResult(null);
+    }
+    setLabelFeedback({
+      tone: "info",
+      text: `Đã xóa ${removed} đa giác mồi AI/K-Means, giữ nguyên ${manualOnly.length} đa giác bạn vẽ tay.`,
+    });
+  };
+
+  const handleDeleteLabelBatch = useCallback(
+    (idsToRemove) => {
+      const idSet = new Set(idsToRemove || []);
+      if (idSet.size === 0) return;
+      const kept = labelFeaturesRef.current.filter((f) => !idSet.has(f.id));
+      const removed = labelFeaturesRef.current.length - kept.length;
+      if (removed === 0) return;
+      commitLabelFeatures(kept);
+      setSelectedLabelId((prev) => (prev && idSet.has(prev) ? null : prev));
+      setServerDiagnostics([]);
+      setLabelFeedback({
+        tone: "info",
+        text: `Đã xóa ${removed} vùng thuộc nhóm đang lọc (bấm Z / Ctrl+Z để hoàn tác).`,
+      });
+    },
+    [commitLabelFeatures]
+  );
+
+  const handleSanitizeLabels = async () => {
+    if (labelFeaturesRef.current.length === 0) return;
+    setIsSanitizingLabels(true);
+    setLabelFeedback({
+      tone: "running",
+      text: "Đang chuẩn hóa dữ liệu: sửa hình tự cắt, bỏ ngoài biên, khử trùng lặp & cắt chồng lấn khác lớp...",
+    });
+    try {
+      const fc = {
+        type: "FeatureCollection",
+        features: labelFeaturesRef.current.map((f) => ({
+          type: "Feature",
+          properties: {
+            class_id: Number(f.properties?.class_id || 1),
+            ...(f.geometry?.type === "LineString" ? { buffer_m: Number(f.properties?.buffer_m || 10) } : {}),
+            ...(f.properties?.source ? { source: f.properties.source } : {}),
+          },
+          geometry: f.geometry,
+        })),
+      };
+      const res = await sanitizeWebLabels(fc);
+      const cleaned = flattenLabelFeatures(res.geojson?.features || [], 1, "cln");
+      commitLabelFeatures(cleaned);
+      setSelectedLabelId(null);
+      setServerDiagnostics([]);
+      const notes = [];
+      if (res.repaired_geometries > 0) notes.push(`sửa ${res.repaired_geometries} hình tự cắt`);
+      if (res.resolved_overlaps > 0) notes.push(`cắt ${res.resolved_overlaps} chồng lấn khác lớp`);
+      if (res.deduplicated_polygons > 0) notes.push(`gộp ${res.deduplicated_polygons} hình trùng`);
+      if (res.dropped_small_polygons > 0) notes.push(`lọc ${res.dropped_small_polygons} rác < 400 m²`);
+      if (res.dropped_out_of_bounds > 0) notes.push(`bỏ ${res.dropped_out_of_bounds} hình ngoài VQG`);
+      if (res.normalized_classes > 0) notes.push(`chuẩn hóa ${res.normalized_classes} mã lớp`);
+      setLabelFeedback({
+        tone: "info",
+        text:
+          notes.length > 0
+            ? `Đã chuẩn hóa (${res.features_before} → ${res.features_after} hình): ${notes.join(", ")}. Bấm Z nếu muốn hoàn tác.`
+            : `Dữ liệu đã sạch chuẩn (${res.features_after} hình hợp lệ, không chồng lấn/trùng lặp).`,
+      });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi chuẩn hóa dữ liệu: ${err.message}` });
+    } finally {
+      setIsSanitizingLabels(false);
+    }
+  };
+
+  const handleImportLabelsFile = async (file) => {
+    try {
+      const parsed = JSON.parse(await file.text());
+      const list = Array.isArray(parsed?.features)
+        ? parsed.features
+        : parsed?.type === "Feature"
+          ? [parsed]
+          : [];
+      const mappedCount = list.filter((f) => resolveImportedClassId(f?.properties, selectedLabelClass).normalized).length;
+      const valid = flattenLabelFeatures(list, selectedLabelClass, "imp");
+      if (valid.length === 0) throw new Error("Không tìm thấy đa giác Polygon hoặc Đường hợp lệ trong file.");
+      commitLabelFeatures((prev) => [...prev, ...valid]);
+      setShowWebLabels(true);
+      setLabelFeedback({
+        tone: "info",
+        text: `Đã nạp & chuẩn hóa 2D ${valid.length} đa giác/đường từ ${file.name}${mappedCount > 0 ? ` (tự ánh xạ ${mappedCount} tên/mã lớp)` : ""}. Bấm 'Chuẩn hóa & Lọc sạch' nếu cần khử trùng/chồng lấn.`,
+      });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi đọc GeoJSON nhãn: ${err.message}` });
+    }
+  };
+
+  const handleAiPrelabelViewport = async () => {
+    setIsPrelabeling(true);
+    setShowWebLabels(true);
+    setLabelFeedback({ tone: "running", text: "AI U-Net đang dự đoán & khoanh vùng mẫu trong khung nhìn..." });
+    try {
+      const bounds = mapBoundsRef.current || [105.51, 10.68, 105.59, 10.74];
+      const res = await prelabelViewport({ bounds, minAreaM2: 400, maxFeatures: 20 });
+      const returned = Array.isArray(res?.features) ? res.features : [];
+      if (returned.length === 0) {
+        setLabelFeedback({
+          tone: "running",
+          text: "Không tìm thấy mảng gọn (400 m²–12 ha) ở giữa khung xem. Hãy zoom gần vùng cần gán nhãn hoặc dùng K-Means.",
+        });
+        return;
+      }
+      commitLabelFeatures((prev) => [...prev, ...returned]);
+      setDrawTarget("label");
+      setLabelTool("edit");
+      handleSelectLabelFeature(returned[0]?.id || null);
+      const summary = Object.entries(res.class_counts || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(" • ");
+      setLabelFeedback({
+        tone: "info",
+        text: `AI tạo ${returned.length} đa giác mồi ở tâm vùng xem. Click đa giác bất kỳ để đổi lớp ngay trên bản đồ hoặc bấm "Xóa mồi AI". (${summary})`,
+      });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi AI gán nhãn mồi: ${err.message}` });
+    } finally {
+      setIsPrelabeling(false);
+    }
+  };
+
+  const handleClusterBoxComplete = useCallback(
+    async (bounds) => {
+      if (isClustering) return;
+      setIsClustering(true);
+      setShowWebLabels(true);
+      setLabelFeedback({
+        tone: "running",
+        text: `Đang phân cụm màu K-Means (k=${clusterK}) trên [B8, B4, B3]...`,
+      });
+      try {
+        const res = await autoClusterBox({
+          bounds,
+          nClusters: clusterK,
+          minAreaM2: 400,
+          maxFeatures: 25,
+        });
+        const returned = Array.isArray(res?.features) ? res.features : [];
+        if (returned.length === 0) {
+          setLabelFeedback({
+            tone: "running",
+            text: "Không tìm thấy mảng cụm màu >= 400 m² trong khung vừa kéo. Hãy khoanh khung rộng hơn.",
+          });
+          return;
+        }
+        commitLabelFeatures((prev) => [...prev, ...returned]);
+        setDrawTarget("label");
+        setLabelTool("edit");
+        handleSelectLabelFeature(returned[0]?.id || null);
+        const summary = Object.entries(res.class_counts || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(" • ");
+        setLabelFeedback({
+          tone: "info",
+          text: `K-Means bóc tách ${returned.length} đa giác. Click chọn đa giác để đổi lớp 1–7 ngay trên thanh nổi phía trên bản đồ. (${summary})`,
+        });
+      } catch (err) {
+        setLabelFeedback({ tone: "error", text: `Lỗi phân cụm K-Means: ${err.message}` });
+      } finally {
+        setIsClustering(false);
+      }
+    },
+    [clusterK, commitLabelFeatures, isClustering]
+  );
+
+  const handleMagicWandClick = useCallback(
+    async (coord) => {
+      if (isWandLoading) return;
+      setIsWandLoading(true);
+      const meta = getLabelClassMeta(selectedLabelClass);
+      setLabelFeedback({
+        tone: "running",
+        text: `Đũa thần đang tách vùng phổ lớp ${meta.id} (${meta.name})...`,
+      });
+      try {
+        const res = await magicWandLabel({
+          lng: coord[0],
+          lat: coord[1],
+          classId: Number(selectedLabelClass),
+          tolerance: wandTolerance,
+          minAreaM2: MIN_LABEL_AREA_M2,
+        });
+        const feat = res?.feature;
+        if (!feat) throw new Error("Không tạo được đa giác từ Đũa thần.");
+        commitLabelFeatures((prev) => [...prev, feat]);
+        handleSelectLabelFeature(feat.id);
+        setShowWebLabels(true);
+        setLabelFeedback({
+          tone: "info",
+          text: `Đũa thần: Đã tạo vùng lớp ${meta.id} (${meta.name}) • ${res.area_m2} m² (NDVI ${res.mean_ndvi}). Click điểm khác để tiếp tục.`,
+        });
+        if (autoInspectEnabled) {
+          runFeatureInspect(feat.geometry, null, Number(selectedLabelClass), { kind: "feature", featureId: feat.id });
+        }
+      } catch (err) {
+        setLabelFeedback({ tone: "error", text: `Đũa thần: ${err.message}` });
+      } finally {
+        setIsWandLoading(false);
+      }
+    },
+    [autoInspectEnabled, commitLabelFeatures, handleSelectLabelFeature, isWandLoading, runFeatureInspect, selectedLabelClass, wandTolerance]
+  );
+
+  useEffect(() => {
+    const isEditableTag = (target) => {
+      const tag = target?.tagName;
+      return (
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        (tag === "INPUT" && !["checkbox", "radio", "range", "button"].includes(target.type))
+      );
+    };
+    const onKeyDown = (e) => {
+      if (isEditableTag(e.target)) return;
+      const tag = e.target?.tagName;
+
+      // Always keep Space from scrolling page or accidentally re-clicking focused toolbar buttons while drawing/labeling
+      if (e.key === " " || e.code === "Space") {
+        if (!e.repeat) spacePanUsedRef.current = false;
+        if (activeTab === "labeling" || isDrawing || tag !== "BUTTON") {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (tag === "BUTTON" && e.key === "Enter") return;
+      if (activeTab !== "labeling" && drawTarget !== "label" && drawTarget !== "aoi") return;
+
+      if (e.key.toLowerCase() === "z" && !e.altKey && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleUndoLabelAction();
+        return;
+      }
+
+      if (
+        ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) &&
+        drawTarget === "label" &&
+        labelTool === "edit" &&
+        selectedLabelId &&
+        draftCoords.length === 0 &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 50 : 10;
+        const dxM = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dyM = e.key === "ArrowUp" ? step : e.key === "ArrowDown" ? -step : 0;
+        handleNudgeSelectedFeature(selectedLabelId, dxM, dyM, !e.repeat);
+        return;
+      }
+
+      if (/^[1-7]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const clsId = Number(e.key);
+        const meta = getLabelClassMeta(clsId);
+        setSelectedLabelClass(clsId);
+        if (drawTarget === "label" && labelTool === "edit" && selectedLabelId) {
+          handleChangeLabelFeatureClass(selectedLabelId, clsId);
+          setStatus(`Đổi đa giác đang chọn sang lớp ${meta.id}: ${meta.name}`);
+        } else {
+          setStatus(`Phím tắt: Chọn lớp ${meta.id} — ${meta.name}`);
+        }
+        setStatusTone("info");
+        return;
+      }
+
+      if (e.key === "Enter") {
+        const minPts = drawTarget === "label" && labelTool === "line" ? 2 : 3;
+        if (
+          (drawTarget === "aoi" || (drawTarget === "label" && (labelTool === "poly" || labelTool === "line"))) &&
+          draftCoords.length >= minPts
+        ) {
+          e.preventDefault();
+          handleFinishDrawing();
+        }
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (showLabelGuide) {
+          setShowLabelGuide(false);
+        } else if (draftCoords.length > 0) {
+          setDraftCoords([]);
+        } else if (selectedLabelId) {
+          setSelectedLabelId(null);
+        } else if (isDrawing) {
+          setDrawTarget(null);
+          setStatus("Đã tạm dừng chế độ vẽ (nhấn công cụ để vẽ tiếp)");
+          setStatusTone("info");
+        }
+        return;
+      }
+
+      if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!e.repeat) startPeekingRgb();
+        return;
+      }
+
+      if (e.key.toLowerCase() === "h" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        setShowWebLabels((v) => !v);
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedLabelId && draftCoords.length === 0) {
+        e.preventDefault();
+        handleDeleteLabelFeature(selectedLabelId);
+      }
+    };
+    const onKeyUp = (e) => {
+      if (e.key.toLowerCase() === "r") {
+        stopPeekingRgb();
+        return;
+      }
+      if ((e.key === " " || e.code === "Space") && !isEditableTag(e.target)) {
+        const usedPan = spacePanUsedRef.current;
+        spacePanUsedRef.current = false;
+        if (!usedPan) {
+          const minPts = drawTarget === "label" && labelTool === "line" ? 2 : 3;
+          if (
+            (drawTarget === "aoi" || (drawTarget === "label" && (labelTool === "poly" || labelTool === "line"))) &&
+            draftCoords.length >= minPts
+          ) {
+            handleFinishDrawing();
+          }
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", stopPeekingRgb);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", stopPeekingRgb);
+    };
+  }, [
+    activeTab,
+    drawTarget,
+    labelTool,
+    draftCoords.length,
+    selectedLabelId,
+    isDrawing,
+    showLabelGuide,
+    handleUndoLabelAction,
+    handleFinishDrawing,
+    handleChangeLabelFeatureClass,
+    handleDeleteLabelFeature,
+    handleNudgeSelectedFeature,
+    startPeekingRgb,
+    stopPeekingRgb,
+  ]);
+
+  const buildCleanLabelFc = () => ({
+    type: "FeatureCollection",
+    features: labelFeatures.map((f) => ({
+      type: "Feature",
+      properties: {
+        class_id: Number(f.properties?.class_id || 1),
+        ...(f.geometry?.type === "LineString"
+          ? { buffer_m: Number(f.properties?.buffer_m || 10) }
+          : {}),
+      },
+      geometry: f.geometry,
+    })),
+  });
+
+  const handleExportLabelsGeojson = () => {
+    const fc = buildCleanLabelFc();
+    const blob = new Blob([JSON.stringify(fc, null, 2)], { type: "application/geo+json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "labels.geojson";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSaveLabelsToBackend = async () => {
+    if (labelFeatures.length === 0) {
+      setLabelFeedback({ tone: "error", text: "Vui lòng vẽ ít nhất 1 đa giác hoặc đường trước khi lưu." });
+      return false;
+    }
+    setIsSavingLabels(true);
+    setLabelFeedback({ tone: "running", text: "Đang buffer đường + rasterize nhãn & cắt patch 256×256..." });
+    try {
+      const fc = buildCleanLabelFc();
+      const res = await rasterizeWebLabels(fc);
+      if (Array.isArray(res.cleaned_geojson?.features)) {
+        const synced = flattenLabelFeatures(res.cleaned_geojson.features, 1, "cln");
+        commitLabelFeatures(synced);
+        setSelectedLabelId(null);
+      }
+      setMaskDirty(false);
+      const clsSummary = Object.entries(res.class_pixels || {})
+        .filter(([, px]) => Number(px) > 0)
+        .map(([k, px]) => `${k.split(":")[1] || k}: ${px} px`)
+        .join(" • ");
+      const outWarn = res.outside_bounds > 0 ? ` (${res.outside_bounds} hình ngoài biên)` : "";
+      const hygieneParts = [];
+      if (Number(res.repaired_geometries) > 0) hygieneParts.push(`sửa ${res.repaired_geometries} hình tự cắt`);
+      if (Number(res.dropped_small_polygons) > 0) hygieneParts.push(`lọc ${res.dropped_small_polygons} vùng < 400 m²`);
+      const hygieneNote = hygieneParts.length > 0 ? ` • Tự làm sạch: ${hygieneParts.join(", ")}` : "";
+      if (res.train_stats) {
+        setTrainStats(res.train_stats);
+      } else {
+        refreshTrainStats();
+      }
+      setServerDiagnostics(Array.isArray(res.polygon_diagnostics) ? res.polygon_diagnostics : []);
+      setLabelFeedback({
+        tone: res.warnings?.length || res.tiles_written === 0 ? "running" : "info",
+        text: `Đã ép mask_2025.tif (${res.polygons} hình${outWarn} → ${res.tiles_written} patch train)${hygieneNote}${clsSummary ? ` — ${clsSummary}` : ""}.`,
+        previewUrl: res.preview_png_url ? `${res.preview_png_url}?t=${Date.now()}` : null,
+        warnings: res.warnings || [],
+      });
+      return true;
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi lưu nhãn: ${err.message}` });
+      return false;
+    } finally {
+      setIsSavingLabels(false);
+    }
+  };
+
+  const handleTriggerRetrain = async () => {
+    try {
+      if (!maskDirty && labelFeaturesRef.current.length === 0 && (!trainStats || Number(trainStats.patches || 0) === 0)) {
+        setLabelFeedback({
+          tone: "error",
+          text: "Chưa có mẫu nhãn nào để học: Bước 1 hãy chọn lớp (1..7) và vẽ ít nhất 2–3 vùng trên bản đồ → Bước 2 bấm Lưu & Ép Mask AI.",
+        });
+        return;
+      }
+      if (maskDirty && labelFeaturesRef.current.length > 0) {
+        setLabelFeedback({ tone: "running", text: "Phát hiện nhãn chưa lưu — đang tự động Ép Mask AI trước khi huấn luyện..." });
+        const saved = await handleSaveLabelsToBackend();
+        if (!saved) return;
+      }
+      const res = await startRetrainUnet(trainEpochs, trainEncoder);
+      setRetrainJobId(res.job_id);
+      setRetrainStatus({
+        job_id: res.job_id,
+        status: "PENDING",
+        progress_pct: 10,
+        label: "Đang mở luồng WebSocket & khởi tạo GPU...",
+        history: [],
+      });
+      setLabelFeedback({ tone: "running", text: "Đang kết nối luồng huấn luyện trực tiếp (Focal+Tversky + ONNX)..." });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Không thể huấn luyện: ${err.message}` });
+    }
+  };
+
+  const handleCancelRetrain = async () => {
+    if (!retrainJobId) return;
+    try {
+      await cancelRetrainUnet(retrainJobId);
+      setRetrainStatus((prev) => ({
+        ...(prev || {}),
+        status: "STOPPING",
+        label: "Đã gửi Kill Switch — đang giữ trọng số tốt nhất...",
+      }));
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi dừng huấn luyện: ${err.message}` });
+    }
+  };
+
+  const effectiveS2RefKind = isPeekingRgb ? "rgb" : s2RefKind;
+  const labelGeojson = useMemo(
+    () => ({
+      type: "FeatureCollection",
+      features: labelFeatures,
+    }),
+    [labelFeatures]
+  );
+  const crossClassOverlaps = useMemo(() => findCrossClassOverlaps(labelFeatures), [labelFeatures]);
+  const polygonDiagnostics = useMemo(() => {
+    const srvByIdx = new Map();
+    if (Array.isArray(serverDiagnostics)) {
+      serverDiagnostics.forEach((d) => {
+        if (d?.index != null && Array.isArray(d.warnings) && d.warnings.length > 0) {
+          srvByIdx.set(Number(d.index), d.warnings);
+        }
+      });
+    }
+    const map = new Map();
+    labelFeatures.forEach((f, idx) => {
+      const isLine = f.geometry?.type === "LineString";
+      const cid = Number(f.properties?.class_id || 1);
+      const ring = isLine ? f.geometry?.coordinates : f.geometry?.coordinates?.[0];
+      const areaM2 = computeFeatureAreaM2(f);
+      const isSmall = !isLine && cid !== 7 && areaM2 < MIN_LABEL_AREA_M2;
+      const isThinOrEdge = !isLine && areaM2 < RECOMMENDED_MIN_AREA_M2;
+      const selfInt = !isLine && Array.isArray(ring) && hasSelfIntersection(ring);
+      const isOverlap = Boolean(f.id && crossClassOverlaps.conflictIds?.has(f.id));
+      const srvWarns = srvByIdx.get(idx + 1) || [];
+      const issues = [];
+      if (selfInt) issues.push("Tự cắt nhau");
+      if (isSmall) issues.push(`< ${MIN_LABEL_AREA_M2} m² (bị lọc)`);
+      else if (isThinOrEdge) issues.push(`< ${RECOMMENDED_MIN_AREA_M2} m² (dễ dính biên)`);
+      if (isOverlap) issues.push("Chồng lấn lớp khác");
+      srvWarns.forEach((w) => issues.push(w));
+      map.set(f.id, {
+        hasError: selfInt || isSmall || isOverlap || srvWarns.length > 0,
+        hasWarn: isThinOrEdge && !isSmall && !selfInt && !isOverlap && srvWarns.length === 0,
+        issues,
+      });
+    });
+    return map;
+  }, [labelFeatures, crossClassOverlaps, serverDiagnostics]);
+  const handleBoundsChange = useCallback((b) => {
+    mapBoundsRef.current = b;
+  }, []);
+  const handleDismissInspect = useCallback(() => {
+    inspectSeqRef.current += 1;
+    inspectTargetRef.current = { kind: "probe", featureId: null };
+    setInspectLoading(false);
+    setInspectResult(null);
+  }, []);
+  const handleDeselectLabel = useCallback(() => handleSelectLabelFeature(null), [handleSelectLabelFeature]);
+  const handleSwitchSatellite = useCallback(() => setBasemap("satellite"), []);
+  const handleOpenLabelGuide = useCallback(() => setShowLabelGuide(true), []);
+  const handleClearCompare = useCallback(() => setCompareData(null), []);
+  const handleSpacePanActivity = useCallback(() => {
+    spacePanUsedRef.current = true;
+  }, []);
+  const handlePickLabelClass = useCallback(
+    (cid) => {
+      setSelectedLabelClass(cid);
+      if (selectedLabelId && labelTool === "edit") {
+        handleChangeLabelFeatureClass(selectedLabelId, cid);
+      } else if (selectedLabelId) {
+        handleSelectLabelFeature(null);
+      }
+    },
+    [selectedLabelId, labelTool, handleChangeLabelFeatureClass, handleSelectLabelFeature]
+  );
+  const s2RefOverlayUrl =
+    effectiveS2RefKind === "rgb"
+      ? s2RefMeta?.rgb_url || null
+      : effectiveS2RefKind === "false"
+        ? s2RefMeta?.false_url || null
+        : null;
+  const s2RefBounds = s2RefMeta?.bounds || null;
+  const s2GridOrigin = s2RefMeta?.bounds
+    ? [s2RefMeta.bounds[0], s2RefMeta.bounds[3]]
+    : DEFAULT_S2_GRID_ORIGIN;
+  const activeDrawColor =
+    drawTarget === "label"
+      ? getEffectiveLabelColor(selectedLabelClass, { s2RefKind: effectiveS2RefKind, syncSatelliteColors })
+      : "#d84315";
+  const hideAnalysisLayers = activeTab === "labeling" && !showAnalysisInLabeling;
 
   return (
     <div style={{ width: "100vw", height: "100vh", position: "relative" }}>
-      <Map
-        initialViewState={TRAM_CHIM_CENTER}
-        mapStyle="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
-        style={{ width: "100%", height: "100%" }}
+      <DensityMap
+        densityGeojson={densityGeojson}
+        compareData={compareData}
+        aoiGeojson={aoiGeojson}
+        basemap={basemap}
+        onBasemapChange={setBasemap}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        opacity={opacity}
+        onOpacityChange={setOpacity}
+        showClassification={showClassification}
+        onToggleClassification={setShowClassification}
+        previewPngUrl={summaryStats?.preview_png_url || null}
+        previewBounds={summaryStats?.preview_bounds || null}
+        s2RefUrl={s2RefOverlayUrl}
+        s2FalseUrl={s2RefMeta?.false_url || null}
+        s2RgbUrl={s2RefMeta?.rgb_url || null}
+        s2RefBounds={s2RefBounds}
+        s2RefKind={effectiveS2RefKind}
+        seasonal={seasonal}
+        isPeekingRgb={isPeekingRgb}
+        onStartPeekRgb={startPeekingRgb}
+        onStopPeekRgb={stopPeekingRgb}
+        onToggleShowWebLabels={setShowWebLabels}
+        syncSatelliteColors={syncSatelliteColors}
+        onToggleSyncSatelliteColors={setSyncSatelliteColors}
+        selectedLabelClass={selectedLabelClass}
+        onPickLabelClass={handlePickLabelClass}
+        hideAnalysisLayers={hideAnalysisLayers}
+        sidebarCollapsed={sidebarCollapsed}
+        labelGeojson={labelGeojson}
+        showWebLabels={showWebLabels}
+        visibleClasses={visibleClasses}
+        onToggleClass={handleToggleClass}
+        isDrawing={isDrawing}
+        drawTarget={drawTarget}
+        labelTool={labelTool}
+        lineBufferM={lineBufferM}
+        autoSnapLabels={autoSnapLabels}
+        s2GridOrigin={s2GridOrigin}
+        selectedLabelId={selectedLabelId}
+        draftCoords={draftCoords}
+        drawColor={activeDrawColor}
+        inspectResult={inspectResult}
+        inspectLoading={inspectLoading}
+        onAddDraftPoint={handleAddDraftPoint}
+        onFinishDrawing={handleFinishDrawing}
+        onCompleteLabelRing={handleCompleteLabelRing}
+        onClusterBoxComplete={handleClusterBoxComplete}
+        onMagicWandClick={handleMagicWandClick}
+        onProbeColorClick={handleProbeColorClick}
+        onInspectFeature={handleInspectFeature}
+        onApplyInspectClass={handleApplyInspectClass}
+        onDismissInspect={handleDismissInspect}
+        onChangeLineWidth={handleChangeLineWidth}
+        onSelectLabelFeature={handleSelectLabelFeature}
+        onBeginLabelEdit={handleBeginLabelEdit}
+        onUpdateLabelFeatureRing={handleUpdateLabelFeatureRing}
+        onBoundsChange={handleBoundsChange}
+        onSelectLabelTool={handleStartLabelDrawing}
+        onChangeLabelFeatureClass={handleChangeLabelFeatureClass}
+        onCloneLabelFeature={handleCloneLabelFeature}
+        onShrinkLabelCore={handleShrinkLabelCore}
+        onDeleteLabelFeature={handleDeleteLabelFeature}
+        onDeselectLabel={handleDeselectLabel}
+        onStopDrawing={handleCancelDrawing}
+        onSpacePanActivity={handleSpacePanActivity}
+        activeOverlay={activeOverlay}
+        activeOverlayKind={activeOverlayKind}
+        overlapConflictIds={crossClassOverlaps.conflictIds}
+        flyToRequest={flyToRequest}
+        focusTrigger={focusTrigger}
       />
-      <div
-        style={{
-          position: "absolute",
-          top: 16,
-          left: 16,
-          background: "rgba(255, 255, 255, 0.95)",
-          padding: 16,
-          borderRadius: 8,
-          boxShadow: "0 2px 10px rgba(0,0,0,0.15)",
-          maxWidth: 320,
-          fontFamily: "system-ui, sans-serif",
+      <ControlPanel
+        activeTab={activeTab}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={setSidebarCollapsed}
+        showAnalysisInLabeling={showAnalysisInLabeling}
+        onToggleShowAnalysisInLabeling={setShowAnalysisInLabeling}
+        onClearAutoSeedLabels={handleClearAutoSeedLabels}
+        onTabChange={(nextTab) => {
+          setActiveTab(nextTab);
+          if (nextTab === "labeling") {
+            setShowWebLabels(true);
+            handleSelectS2Ref("false");
+            if (!trainStats && !trainStatsLoading) {
+              refreshTrainStats();
+            }
+            if (!drawTarget || drawTarget === "aoi") {
+              handleStartLabelDrawing(labelTool);
+            }
+          } else {
+            if (drawTarget === "label") setDrawTarget(null);
+            setDraftCoords([]);
+            setSelectedLabelId(null);
+            inspectSeqRef.current += 1;
+            setInspectLoading(false);
+            setInspectResult(null);
+            setS2RefKind("none");
+            setActiveOverlayKind("none");
+            stopPeekingRgb();
+          }
         }}
-      >
-        <h3 style={{ margin: "0 0 8px" }}>NLCNPM23CS-28 — VQG Tràm Chim</h3>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <label>
-            Từ ngày:
-            <input
-              type="date"
-              value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
-              style={{ width: "100%" }}
-            />
-          </label>
-          <label>
-            Đến ngày:
-            <input
-              type="date"
-              value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
-              style={{ width: "100%" }}
-            />
-          </label>
-          <button
-            type="button"
-            onClick={() => setStatus("Đã sẵn sàng kết nối POST /api/predict")}
+        systemStatus={systemStatus}
+        modelMode={modelMode}
+        onModelModeChange={setModelMode}
+        startDate={startDate}
+        endDate={endDate}
+        onStartDateChange={setStartDate}
+        onEndDateChange={setEndDate}
+        onAnalyze={handleAnalyze}
+        onCancelTask={handleCancelTask}
+        isLoading={isLoading}
+        progressPct={progressPct}
+        progressLabel={progressLabel}
+        status={status}
+        statusTone={statusTone}
+        summaryStats={summaryStats}
+        resultUrls={resultUrls}
+        hasDensityData={Boolean(densityGeojson?.features?.length)}
+        onExportCsv={handleExportCsv}
+        drawTarget={drawTarget}
+        isDrawing={isDrawing}
+        draftCount={draftCoords.length}
+        labelTool={labelTool}
+        lineBufferM={lineBufferM}
+        onChangeLineBufferM={setLineBufferM}
+        autoInspectEnabled={autoInspectEnabled}
+        onToggleAutoInspect={setAutoInspectEnabled}
+        autoSnapLabels={autoSnapLabels}
+        onToggleAutoSnapLabels={setAutoSnapLabels}
+        wandTolerance={wandTolerance}
+        onWandToleranceChange={setWandTolerance}
+        clusterK={clusterK}
+        onClusterKChange={setClusterK}
+        isClustering={isClustering}
+        selectedLabelId={selectedLabelId}
+        onSelectLabelFeature={handleSelectLabelFeature}
+        aoiGeojson={aoiGeojson}
+        maskDirty={maskDirty}
+        trainEpochs={trainEpochs}
+        onChangeTrainEpochs={setTrainEpochs}
+        undoDepth={undoDepth}
+        onUndoLabelAction={handleUndoLabelAction}
+        isPrelabeling={isPrelabeling}
+        isWandLoading={isWandLoading}
+        onAiPrelabelViewport={handleAiPrelabelViewport}
+        onStartDrawing={handleStartDrawing}
+        onStartLabelDrawing={handleStartLabelDrawing}
+        onUndoDraftPoint={handleUndoDraftPoint}
+        onFinishDrawing={handleFinishDrawing}
+        onCancelDrawing={handleCancelDrawing}
+        onSelectAoiPreset={handleSelectAoiPreset}
+        onUploadAoiFile={handleUploadAoiFile}
+        selectedLabelClass={selectedLabelClass}
+        onSelectLabelClass={setSelectedLabelClass}
+        labelFeatures={labelFeatures}
+        showWebLabels={showWebLabels}
+        onToggleShowWebLabels={setShowWebLabels}
+        onDeleteLabelFeature={handleDeleteLabelFeature}
+        onDeleteLabelBatch={handleDeleteLabelBatch}
+        onChangeLabelFeatureClass={handleChangeLabelFeatureClass}
+        onCloneLabelFeature={handleCloneLabelFeature}
+        onClearLabels={handleClearLabels}
+        onImportLabelsFile={handleImportLabelsFile}
+        onExportLabelsGeojson={handleExportLabelsGeojson}
+        onSanitizeLabels={handleSanitizeLabels}
+        isSanitizingLabels={isSanitizingLabels}
+        onSaveLabelsToBackend={handleSaveLabelsToBackend}
+        isSavingLabels={isSavingLabels}
+        labelFeedback={labelFeedback}
+        trainStats={trainStats}
+        trainStatsLoading={trainStatsLoading}
+        onRefreshTrainStats={refreshTrainStats}
+        trainEncoder={trainEncoder}
+        onChangeTrainEncoder={setTrainEncoder}
+        retrainStatus={retrainStatus}
+        isRetraining={Boolean(retrainJobId)}
+        onTriggerRetrain={handleTriggerRetrain}
+        onCancelRetrain={handleCancelRetrain}
+        isRollingBack={isRollingBack}
+        onRollbackModel={handleRollbackModel}
+        crossClassOverlaps={crossClassOverlaps}
+        polygonDiagnostics={polygonDiagnostics}
+        onFocusCoord={handleFocusCoord}
+        onFocusLabelFeature={handleFocusLabelFeature}
+        onShrinkLabelCore={handleShrinkLabelCore}
+        activeOverlay={activeOverlay}
+        activeOverlayKind={activeOverlayKind}
+        isOverlayLoading={isOverlayLoading}
+        onToggleActiveOverlay={handleToggleActiveOverlay}
+        preflightInfo={preflightInfo}
+        isPreflighting={isPreflighting}
+        onPreflightCheck={handlePreflightCheck}
+        resultBundleUrl={getResultBundleUrl(activeTaskId)}
+        onSwitchSatellite={handleSwitchSatellite}
+        s2RefKind={effectiveS2RefKind}
+        rawS2RefKind={s2RefKind}
+        isPeekingRgb={isPeekingRgb}
+        onStartPeekRgb={startPeekingRgb}
+        onStopPeekRgb={stopPeekingRgb}
+        onOpenLabelGuide={handleOpenLabelGuide}
+        syncSatelliteColors={syncSatelliteColors}
+        onToggleSyncSatelliteColors={setSyncSatelliteColors}
+        onSelectS2Ref={handleSelectS2Ref}
+        history={history}
+        activeTaskId={activeTaskId}
+        onSelectHistoryTask={handleSelectHistoryTask}
+        onDeleteHistoryTask={handleDeleteHistoryTask}
+        compareData={compareData}
+        onCompareTasks={handleCompareTasks}
+        onClearCompare={handleClearCompare}
+      />
+
+      {showLabelGuide && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowLabelGuide(false)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.56)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+            zIndex: 50,
+            fontFamily: "system-ui, sans-serif",
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
             style={{
-              padding: "8px 12px",
-              background: "#1b5e20",
-              color: "#fff",
-              border: "none",
-              borderRadius: 4,
-              cursor: "pointer",
+              background: "#fff",
+              borderRadius: 12,
+              maxWidth: 640,
+              width: "100%",
+              maxHeight: "88vh",
+              overflowY: "auto",
+              padding: "18px 20px",
+              boxShadow: "0 16px 40px rgba(0,0,0,0.28)",
+              fontSize: 12.5,
+              lineHeight: 1.5,
+              color: "#1e293b",
             }}
           >
-            Phân tích
-          </button>
-          <small>{status}</small>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0, fontSize: 15, color: "#00695c" }}>
+                Hướng dẫn gán nhãn chuẩn Viễn thám (Màu giả B8-B4-B3)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowLabelGuide(false)}
+                style={{ border: "1px solid #cbd5e1", background: "#f8fafc", borderRadius: 6, padding: "2px 8px", cursor: "pointer", fontWeight: 700 }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 8, padding: "9px 11px", marginBottom: 12 }}>
+              <strong style={{ color: "#0f766e", display: "block", marginBottom: 4 }}>
+                Vì sao bắt buộc khóa nền Màu giả B8-B4-B3 khi gán nhãn?
+              </strong>
+              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                <li><strong>Lật tẩy nước & bùn mùa khô:</strong> Ảnh RGB thường nhìn bùn, nước đục, cỏ khô gần giống nhau (nâu xám). Trên B8-B4-B3, tia cận hồng ngoại bị nước hấp thụ sạch nên mặt nước & kênh luôn hiện <strong>đen thui / xanh lam đặc kịt</strong>.</li>
+                <li><strong>Soi rạch ròi Diệp lục (Tràm vs Cỏ):</strong> Cỏ / lúa ma rực lên <strong>đỏ tươi / hồng sáng mịn</strong>, còn Rừng tràm có cấu trúc tán nhám nên hiện <strong>đỏ thẫm / nâu tía</strong>.</li>
+                <li><strong>Soi nhanh Màu Thật (RGB):</strong> Khi cần kiểm tra một điểm sáng là nhà/đường hay đất trống, hãy <strong>nhấn giữ nút 👁 Soi Màu Thật</strong> (hoặc giữ phím <strong>R</strong>) — vừa buông tay hệ thống tự bật lại <strong>B8-B4-B3</strong> ngay.</li>
+              </ul>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 12 }}>
+              <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, padding: 9, background: "#f8fafc" }}>
+                <strong style={{ color: "#1b5e20", display: "block", marginBottom: 4 }}>Quy trình 4 bước cực nhàn</strong>
+                <ol style={{ margin: 0, paddingLeft: 17 }}>
+                  <li>Chọn lớp ở danh sách hoặc bấm thẳng lên <strong>Bảng Nối màu góc dưới phải</strong>.</li>
+                  <li>Dùng <strong>Kéo ô / Tự do / Đũa thần / K-Means</strong> khoanh các mảng lõi <em>&ldquo;rõ như ban ngày&rdquo;</em>; kênh/đê mảnh dùng <strong>Đường</strong>.</li>
+                  <li>Chỗ pha tạp nhiều màu chưa chắc → bấm <strong>Soi phổ ?</strong> để AI đọc chỉ số NDVI / NIR B8 và gợi ý Top 3 lớp.</li>
+                  <li>Rải mỗi lớp <strong>15–20 mảng lõi</strong> → bấm <strong>Lưu & Ép Mask AI</strong> → <strong>Huấn luyện lại U-Net</strong>.</li>
+                </ol>
+              </div>
+              <div style={{ border: "1px solid #e2e8f0", borderRadius: 8, padding: 9, background: "#f8fafc" }}>
+                <strong style={{ color: "#0369a1", display: "block", marginBottom: 4 }}>Phím tắt thần tốc</strong>
+                <ul style={{ margin: 0, paddingLeft: 17 }}>
+                  <li><strong>Giữ R</strong> (hoặc nút 👁): Soi lướt ảnh RGB Thật, nhả tay về ngay B8-B4-B3.</li>
+                  <li><strong>Phím H:</strong> Bật/tắt nhanh nhãn vẽ để soi từng pixel 10m nguyên bản.</li>
+                  <li><strong>Giữ Space + Kéo (hoặc Chuột phải):</strong> Di chuyển bản đồ mọi lúc không mất công cụ đang vẽ.</li>
+                  <li><strong>Cuộn / + / − / Mũi tên:</strong> Phóng to, thu nhỏ & trượt khung nhìn mượt mà.</li>
+                  <li><strong>Phím 1–7:</strong> Chọn nhanh lớp phủ (hoặc đổi lớp đa giác đang sửa).</li>
+                  <li><strong>Click lại đỉnh đầu / Space / Enter:</strong> Tự khép kín <strong>Đa giác</strong> hoặc chốt <strong>Đường</strong>.</li>
+                  <li><strong>Z / Ctrl+Z / Delete / Esc:</strong> Hoàn tác / Xóa hình đang chọn / Tạm dừng vẽ.</li>
+                  <li><strong>Nhân bản + Phím mũi tên:</strong> Sao chép vùng & dịch 10m (giữ Shift dịch 50m).</li>
+                </ul>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                onClick={() => setShowLabelGuide(false)}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 6,
+                  border: "none",
+                  background: "#00695c",
+                  color: "#fff",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                Đã hiểu, tiếp tục gán nhãn trên B8-B4-B3
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -1,9 +1,16 @@
 import json
+import math
 import os
 import time
-from typing import Callable, List, Optional, TypeVar
+from typing import Callable, List, Optional, Tuple, TypeVar
 
 import ee
+import geopandas as gpd
+import numpy as np
+import rasterio
+from rasterio.features import rasterize
+from rasterio.transform import Affine
+from shapely.geometry import shape
 
 T = TypeVar("T")
 
@@ -11,6 +18,7 @@ VALID_SCL_CLASSES = [4, 5, 6, 11]  # Vegetation, Non-vegetated, Water, Snow/Ice
 TARGET_CRS = "EPSG:32648"
 TARGET_SCALE = 10
 DEFAULT_S2_BANDS = ["B2", "B3", "B4", "B8", "B11", "NDVI", "MNDWI"]
+MAX_AOI_PIXELS = 16_000_000
 
 
 def retry_with_backoff(fn: Callable[[], T], max_retries: int = 4, base_delay: float = 2.0) -> T:
@@ -26,14 +34,26 @@ def retry_with_backoff(fn: Callable[[], T], max_retries: int = 4, base_delay: fl
 
 
 def init_gee() -> None:
-    """Initialize Google Earth Engine using a Service Account."""
-    service_account = os.getenv("GEE_SERVICE_ACCOUNT")
-    key_path = os.getenv("GEE_PRIVATE_KEY_PATH")
-    if service_account and key_path and os.path.exists(key_path):
-        credentials = ee.ServiceAccountCredentials(service_account, key_path)
-        ee.Initialize(credentials)
-    else:
-        ee.Initialize()
+    """Initialize Google Earth Engine using a Service Account JSON key."""
+    key_path = os.getenv("GEE_PRIVATE_KEY_PATH", "/app/secrets/gee-key.json")
+    if not key_path or not os.path.isfile(key_path):
+        raise RuntimeError(
+            "Chưa cấu hình Google Earth Engine: đặt file key Service Account tại "
+            "secrets/gee-key.json và GEE_SERVICE_ACCOUNT trong .env"
+        )
+
+    with open(key_path, "r", encoding="utf-8") as f:
+        key_data = json.load(f)
+
+    service_account = os.getenv("GEE_SERVICE_ACCOUNT") or key_data.get("client_email")
+    if not service_account:
+        raise RuntimeError(
+            "Thiếu client_email hoặc GEE_SERVICE_ACCOUNT để xác thực Google Earth Engine."
+        )
+
+    project = os.getenv("GEE_PROJECT") or key_data.get("project_id") or None
+    credentials = ee.ServiceAccountCredentials(service_account, key_path)
+    retry_with_backoff(lambda: ee.Initialize(credentials, project=project))
 
 
 def mask_s2_clouds_scl(image: ee.Image) -> ee.Image:
@@ -56,8 +76,9 @@ def get_sentinel2_composite(
     start_date: str,
     end_date: str,
     bands: Optional[List[str]] = None,
+    clip: bool = True,
 ) -> ee.Image:
-    """Build a cloud-masked Sentinel-2 L2A median composite clipped to the AOI."""
+    """Build a cloud-masked Sentinel-2 L2A median composite (unclipped when full U-Net context is needed)."""
     geometry = ee.Geometry(json.loads(aoi_geojson))
     selected_bands = bands or DEFAULT_S2_BANDS
 
@@ -76,7 +97,7 @@ def get_sentinel2_composite(
 
     dataset = s2.map(mask_s2_clouds_scl).map(add_spectral_indices)
     composite = dataset.median().select(selected_bands)
-    return composite.clip(geometry)
+    return composite.clip(geometry) if clip else composite
 
 
 def get_sentinel1_composite(
@@ -112,3 +133,135 @@ def get_sentinel1_composite(
         )
 
     return s1.map(_focal_median).median().clip(geometry)
+
+
+def aoi_utm_grid(aoi_geojson: str, cell: int = 100) -> Tuple[float, float, int, int, Affine]:
+    """Compute a 100m-snapped EPSG:32648 raster grid at 10m resolution for the AOI."""
+    geom = shape(json.loads(aoi_geojson))
+    minx, miny, maxx, maxy = gpd.GeoSeries([geom], crs=4326).to_crs(TARGET_CRS).total_bounds
+
+    minx_s = math.floor(minx / cell) * cell
+    miny_s = math.floor(miny / cell) * cell
+    maxx_s = math.ceil(maxx / cell) * cell
+    maxy_s = math.ceil(maxy / cell) * cell
+
+    width = int(round((maxx_s - minx_s) / TARGET_SCALE))
+    height = int(round((maxy_s - miny_s) / TARGET_SCALE))
+
+    if width <= 0 or height <= 0:
+        raise ValueError("Vùng quan tâm (AOI) không hợp lệ.")
+    if width * height > MAX_AOI_PIXELS:
+        raise ValueError(
+            f"Vùng quan tâm (AOI) quá lớn ({width}x{height} pixel ở độ phân giải 10m). "
+            "Vui lòng chọn vùng nhỏ hơn."
+        )
+
+    transform = rasterio.Affine(TARGET_SCALE, 0, minx_s, 0, -TARGET_SCALE, maxy_s)
+    return float(minx_s), float(maxy_s), width, height, transform
+
+
+def expand_context_grid(
+    minx: float,
+    maxy: float,
+    width: int,
+    height: int,
+    min_ctx_px: int = 256,
+) -> Tuple[int, int, float, float, int, int]:
+    """Pad small AOI grids symmetrically to >= 256x256 real context pixels before U-Net inference."""
+    target_w = max(width, min_ctx_px)
+    target_h = max(height, min_ctx_px)
+    pad_left = (target_w - width) // 2
+    pad_top = (target_h - height) // 2
+    ctx_minx = float(minx - pad_left * TARGET_SCALE)
+    ctx_maxy = float(maxy + pad_top * TARGET_SCALE)
+    return pad_left, pad_top, ctx_minx, ctx_maxy, target_w, target_h
+
+
+def rasterize_aoi_mask(
+    aoi_geojson: str,
+    width: int,
+    height: int,
+    transform: Affine,
+) -> np.ndarray:
+    """Rasterize the exact EPSG:4326 AOI polygon onto the EPSG:32648 output grid."""
+    geom = shape(json.loads(aoi_geojson))
+    utm_geom = gpd.GeoSeries([geom], crs=4326).to_crs(TARGET_CRS).iloc[0]
+    mask = rasterize(
+        [(utm_geom, 1)],
+        out_shape=(height, width),
+        transform=transform,
+        fill=0,
+        dtype="uint8",
+        all_touched=True,
+    )
+    return mask > 0
+
+
+def download_composite_array(
+    composite: ee.Image,
+    minx: float,
+    maxy: float,
+    width: int,
+    height: int,
+    bands: Optional[List[str]] = None,
+    tile: int = 512,
+    nodata_fill: float = 0.0,
+) -> np.ndarray:
+    """Download a GEE composite in EPSG:32648 tiles via computePixels into a (C, H, W) float32 array."""
+    selected_bands = bands or DEFAULT_S2_BANDS
+    img = composite.select(selected_bands).unmask(nodata_fill, sameFootprint=False).toFloat()
+    out = np.zeros((len(selected_bands), height, width), dtype=np.float32)
+
+    for y in range(0, height, tile):
+        h = min(tile, height - y)
+        for x in range(0, width, tile):
+            w = min(tile, width - x)
+            request = {
+                "expression": img,
+                "fileFormat": "NUMPY_NDARRAY",
+                "grid": {
+                    "dimensions": {"width": w, "height": h},
+                    "affineTransform": {
+                        "scaleX": TARGET_SCALE,
+                        "shearX": 0,
+                        "translateX": minx + x * TARGET_SCALE,
+                        "shearY": 0,
+                        "scaleY": -TARGET_SCALE,
+                        "translateY": maxy - y * TARGET_SCALE,
+                    },
+                    "crsCode": TARGET_CRS,
+                },
+            }
+            arr = retry_with_backoff(lambda req=request: ee.data.computePixels(req))
+            tile_data = np.stack([arr[b] for b in selected_bands], axis=0).astype(np.float32)
+            tile_data = np.where(np.isfinite(tile_data), tile_data, nodata_fill)
+            out[:, y : y + h, x : x + w] = tile_data
+
+    return out
+
+
+def check_gee_scene_counts(
+    aoi_geojson: str,
+    start_date: str,
+    end_date: str,
+    orbit_pass: str = "DESCENDING",
+) -> dict:
+    """Fast preflight metadata query for available Sentinel-2 L2A & Sentinel-1 GRD scenes before full inference."""
+    geometry = ee.Geometry(json.loads(aoi_geojson))
+    s2 = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(geometry)
+        .filterDate(start_date, end_date)
+    )
+    s1 = (
+        ee.ImageCollection("COPERNICUS/S1_GRD")
+        .filterBounds(geometry)
+        .filterDate(start_date, end_date)
+        .filter(ee.Filter.eq("instrumentMode", "IW"))
+        .filter(ee.Filter.eq("orbitProperties_pass", orbit_pass))
+        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VH"))
+    )
+    s2_count = int(retry_with_backoff(lambda: s2.size().getInfo()) or 0)
+    s1_count = int(retry_with_backoff(lambda: s1.size().getInfo()) or 0)
+    return {"s2_scenes": s2_count, "s1_scenes": s1_count}
