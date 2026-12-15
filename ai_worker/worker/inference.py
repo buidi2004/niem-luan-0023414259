@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 import glob
 import logging
@@ -8,12 +10,19 @@ from typing import List, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
-import segmentation_models_pytorch as smp
-import torch
+try:
+    import segmentation_models_pytorch as smp
+except ImportError:  # light worker image: U-Net (PyTorch) unavailable, spectral fallback still runs
+    smp = None
+try:
+    import torch
+except ImportError:
+    torch = None
 from PIL import Image
 from rasterio.transform import array_bounds
 from rasterio.warp import Resampling, calculate_default_transform, reproject
 from scipy.ndimage import uniform_filter
+import shapely
 from shapely.geometry import box
 
 DEFAULT_CRS = "EPSG:32648"
@@ -23,13 +32,24 @@ logger = logging.getLogger(__name__)
 CLASS_PALETTE_RGBA = np.array(
     [
         [0, 0, 0, 0],        # 0: Background (transparent)
-        [27, 94, 32, 220],   # 1: Rừng tràm
-        [139, 195, 74, 200], # 2: Cỏ / Lúa ma
+        [22, 163, 74, 225],  # 1: Rừng tràm (#16a34a)
+        [250, 204, 21, 215], # 2: Cỏ / Lúa ma (#facc15)
         [205, 220, 57, 200], # 3: Đồng cỏ năng
         [233, 30, 99, 200],  # 4: Sen / Súng
-        [3, 169, 244, 200],  # 5: Mặt nước
+        [2, 132, 199, 220],  # 5: Mặt nước (#0284c7)
         [141, 110, 99, 200], # 6: Đất trống / cháy
-        [255, 152, 0, 220],  # 7: Đê / Kênh / Công trình
+        [147, 51, 234, 225], # 7: Đê / Kênh / Công trình (#9333ea)
+    ],
+    dtype=np.uint8,
+)
+
+CLASS_PALETTE_4_RGBA = np.array(
+    [
+        [0, 0, 0, 0],        # 0: Background
+        [22, 163, 74, 225],  # 1: Rừng tràm (#16a34a)
+        [250, 204, 21, 215], # 2: Cỏ ngập nước (#facc15)
+        [2, 132, 199, 220],  # 3: Mặt nước (#0284c7)
+        [147, 51, 234, 225], # 4: Đất trống / Đê kênh (#9333ea)
     ],
     dtype=np.uint8,
 )
@@ -107,6 +127,8 @@ def build_unet_model(
     encoder_name: str = "resnet34",
 ) -> torch.nn.Module:
     """Create SMP U-Net model (default ResNet34 on B2, B3, B4, B8, B11, NDVI)."""
+    if smp is None or torch is None:
+        raise RuntimeError("PyTorch/segmentation-models chưa được cài trong image worker này (bản light).")
     return smp.Unet(
         encoder_name=encoder_name,
         encoder_weights=None,
@@ -193,7 +215,19 @@ def load_onnx_model(onnx_path: str, device: str = "cpu") -> Optional[OnnxUnetWra
     out_shape = session.get_outputs()[0].shape
     num_classes = int(out_shape[1]) if len(out_shape) >= 2 and isinstance(out_shape[1], int) else 8
     logger.info("ĐÃ LOAD U-NET ONNX (%s) TỪ %s TRÊN %s", active_provider, onnx_path, device)
-    return OnnxUnetWrapper(session=session, provider_name=active_provider, num_classes=num_classes)
+    wrapper = OnnxUnetWrapper(session=session, provider_name=active_provider, num_classes=num_classes)
+    metrics_file = Path(onnx_path).with_suffix(".metrics.json")
+    if metrics_file.is_file():
+        try:
+            import json
+
+            meta = json.loads(metrics_file.read_text(encoding="utf-8"))
+            wrapper._channel_mean = meta.get("channel_mean")
+            wrapper._channel_std = meta.get("channel_std")
+            wrapper._temperature = meta.get("temperature")
+        except Exception:
+            pass
+    return wrapper
 
 
 def get_model_runtime_label(model) -> str:
@@ -222,7 +256,7 @@ def load_model(
 
     if prefer_onnx and os.getenv("ENABLE_ONNX_INFERENCE", "1") != "0":
         onnx_companion = w_path.with_suffix(".onnx")
-        if onnx_companion.is_file() and onnx_companion.stat().st_mtime >= w_path.stat().st_mtime - 0.05:
+        if onnx_companion.is_file() and onnx_companion.stat().st_mtime >= w_path.stat().st_mtime:
             try:
                 ort_model = load_onnx_model(str(onnx_companion), device=device)
                 if ort_model is not None:
@@ -230,6 +264,9 @@ def load_model(
             except Exception as exc:
                 logger.warning("Không thể load ONNX (%s), chuyển về PyTorch: %s", onnx_companion, exc)
 
+    if torch is None:
+        logger.warning("Bỏ qua trọng số PyTorch %s: torch không có trong image worker này, dùng ONNX/fallback.", w_path)
+        return None
     obj = torch.load(str(w_path), map_location=device, weights_only=False)
     if isinstance(obj, dict):
         state_dict = obj.get("state_dict") or obj.get("model_state_dict") or obj
@@ -241,7 +278,14 @@ def load_model(
             classes=classes,
             encoder_name=encoder_name,
         )
+        if any(k.startswith("segmentation_head.1.") for k in state_dict):
+            model.segmentation_head = torch.nn.Sequential(
+                torch.nn.Dropout2d(p=0.0), model.segmentation_head
+            )
         model.load_state_dict(state_dict)
+        model._channel_mean = obj.get("channel_mean")
+        model._channel_std = obj.get("channel_std")
+        model._temperature = obj.get("temperature")
     else:
         encoder_name = "custom"
         model = obj
@@ -259,11 +303,13 @@ def _build_gaussian_weight_map(patch_size: int = 256, sigma_ratio: float = 0.4) 
     return np.maximum(g2d, 0.02)
 
 
-def _softmax_probs_from_logits(logits: np.ndarray) -> np.ndarray:
+def _softmax_probs_from_logits(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    t = max(0.05, float(temperature))
     if logits.shape[1] > 1:
         logits = logits.copy()
         logits[:, 0, :, :] = -9999.0
-    logits_shift = logits - np.max(logits, axis=1, keepdims=True)
+    logits_scaled = logits / t
+    logits_shift = logits_scaled - np.max(logits_scaled, axis=1, keepdims=True)
     exp_arr = np.exp(np.clip(logits_shift, -50.0, 50.0))
     return (exp_arr / np.maximum(np.sum(exp_arr, axis=1, keepdims=True), 1e-8)).astype(np.float32)
 
@@ -290,11 +336,11 @@ def sliding_window_inference(
     if hasattr(model, "eval"):
         model.eval()
     channels, height, width = image.shape
-    num_classes = (
-        int(model.num_classes)
-        if getattr(model, "is_onnx", False)
-        else int(model.segmentation_head[0].out_channels)
-    )
+    if getattr(model, "is_onnx", False):
+        num_classes = int(model.num_classes)
+    else:
+        conv_layers = [m for m in model.segmentation_head.modules() if isinstance(m, torch.nn.Conv2d)]
+        num_classes = int(conv_layers[-1].out_channels) if conv_layers else 8
     prob_sum = np.zeros((num_classes, height, width), dtype=np.float32)
     weight_sum = np.zeros((height, width), dtype=np.float32)
     weight_window = (
@@ -312,6 +358,9 @@ def sliding_window_inference(
         x_starts.append(max(0, width - patch_size))
 
     is_cuda = str(device).startswith("cuda")
+    chunk_size = 8 if is_cuda else 2
+    temperature = float(getattr(model, "_temperature", None) or 1.0)
+    windows = []
     for y in y_starts:
         for x in x_starts:
             patch = image[:, y : y + patch_size, x : x + patch_size]
@@ -324,39 +373,72 @@ def sliding_window_inference(
                 )
             else:
                 patch_in = patch
+            windows.append((y, x, ph, pw, patch_in))
 
-            if use_tta:
-                batch_in = np.stack(
+    def _accumulate_chunk(chunk):
+        if use_tta:
+            views = []
+            for _, _, _, _, p_in in chunk:
+                views.extend(
                     [
-                        patch_in,
-                        patch_in[:, :, ::-1],
-                        patch_in[:, ::-1, :],
-                        np.rot90(patch_in, k=1, axes=(1, 2)),
-                    ],
-                    axis=0,
+                        p_in,
+                        p_in[:, :, ::-1],
+                        p_in[:, ::-1, :],
+                        np.rot90(p_in, k=1, axes=(1, 2)),
+                    ]
                 )
-                logits_4 = _forward_logits_batch(model, batch_in, device)
-                probs_4 = _softmax_probs_from_logits(logits_4)
+            batch_in = np.stack(views, axis=0)
+            logits_b = _forward_logits_batch(model, batch_in, device)
+            probs_b = _softmax_probs_from_logits(logits_b, temperature=temperature)
+            probs_b = probs_b.reshape(len(chunk), 4, num_classes, patch_size, patch_size)
+            for idx_w, (y, x, ph, pw, _) in enumerate(chunk):
+                p4 = probs_b[idx_w]
                 probs_avg = 0.25 * (
-                    probs_4[0]
-                    + probs_4[1, :, :, ::-1]
-                    + probs_4[2, :, ::-1, :]
-                    + np.rot90(probs_4[3], k=-1, axes=(1, 2))
+                    p4[0]
+                    + p4[1, :, :, ::-1]
+                    + p4[2, :, ::-1, :]
+                    + np.rot90(p4[3], k=-1, axes=(1, 2))
                 )
                 probs = probs_avg[:, :ph, :pw]
-            else:
-                logits_1 = _forward_logits_batch(model, patch_in[None, ...], device)
-                probs = _softmax_probs_from_logits(logits_1)[0, :, :ph, :pw]
+                w_sub = weight_window[:ph, :pw]
+                prob_sum[:, y : y + ph, x : x + pw] += probs * w_sub[None, :, :]
+                weight_sum[y : y + ph, x : x + pw] += w_sub
+        else:
+            batch_in = np.stack([item[4] for item in chunk], axis=0)
+            logits_b = _forward_logits_batch(model, batch_in, device)
+            probs_b = _softmax_probs_from_logits(logits_b, temperature=temperature)
+            for idx_w, (y, x, ph, pw, _) in enumerate(chunk):
+                probs = probs_b[idx_w, :, :ph, :pw]
+                w_sub = weight_window[:ph, :pw]
+                prob_sum[:, y : y + ph, x : x + pw] += probs * w_sub[None, :, :]
+                weight_sum[y : y + ph, x : x + pw] += w_sub
 
-            w_sub = weight_window[:ph, :pw]
-            prob_sum[:, y : y + ph, x : x + pw] += probs * w_sub[None, :, :]
-            weight_sum[y : y + ph, x : x + pw] += w_sub
+    for start_idx in range(0, len(windows), chunk_size):
+        chunk = windows[start_idx : start_idx + chunk_size]
+        try:
+            _accumulate_chunk(chunk)
+        except Exception as exc:
+            if len(chunk) > 1 and is_cuda:
+                logger.warning("Chunk CUDA batch (%d) fallback sang từng patch: %s", len(chunk), exc)
+                if torch is not None and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                for single in chunk:
+                    _accumulate_chunk([single])
+            else:
+                raise
 
     if is_cuda and not getattr(model, "is_onnx", False):
         torch.cuda.empty_cache()
 
     avg_probs = prob_sum / np.maximum(weight_sum[None, :, :], 1e-6)
-    mask = np.argmax(avg_probs, axis=0).astype(np.uint8)
+    if num_classes == 4:
+        # 0-based 4-class model: 0->1 (Rừng tràm), 1->2 (Cỏ ngập nước), 2->3 (Mặt nước), 3->4 (Đất trống / Đê kênh)
+        mask = (1 + np.argmax(avg_probs, axis=0)).astype(np.uint8)
+    else:
+        # 1-based model (classes 5 or 8): channel 0 is untrained background; suppress it so valid pixels stay in 1..4 / 1..7
+        cls_probs = avg_probs.copy()
+        cls_probs[0] = -1.0
+        mask = np.argmax(cls_probs, axis=0).astype(np.uint8)
     if return_probs:
         return mask, avg_probs
     return mask
@@ -437,6 +519,12 @@ def classify(
     valid = np.isfinite(data).all(axis=0) & (data[:5].sum(axis=0) > 0)
     if model is not None:
         x = prepare_s2_model_input(data[:6])
+        c_mean = getattr(model, "_channel_mean", None)
+        c_std = getattr(model, "_channel_std", None)
+        if c_mean is not None and c_std is not None:
+            m_arr = np.asarray(c_mean, dtype=np.float32).reshape(-1, 1, 1)
+            s_arr = np.maximum(np.asarray(c_std, dtype=np.float32).reshape(-1, 1, 1), np.float32(1e-6))
+            x = ((x - m_arr) / s_arr).astype(np.float32, copy=False)
         mask = sliding_window_inference(model, x, patch_size=256, stride=128, device=device)
         method = "unet"
     else:
@@ -501,6 +589,12 @@ def classify_with_probs(
     if model is not None:
         valid = np.isfinite(data[:5]).all(axis=0) & (data[:5].sum(axis=0) > 0)
         x = prepare_s2_model_input(data[:6])
+        c_mean = getattr(model, "_channel_mean", None)
+        c_std = getattr(model, "_channel_std", None)
+        if c_mean is not None and c_std is not None:
+            m_arr = np.asarray(c_mean, dtype=np.float32).reshape(-1, 1, 1)
+            s_arr = np.maximum(np.asarray(c_std, dtype=np.float32).reshape(-1, 1, 1), np.float32(1e-6))
+            x = ((x - m_arr) / s_arr).astype(np.float32, copy=False)
         mask, probs = sliding_window_inference(
             model, x, patch_size=256, stride=128, device=device, return_probs=True
         )
@@ -518,58 +612,297 @@ def classify_s1(s1_data: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str]:
     return mask, valid, "s1_sar_flood_fallback"
 
 
+def classify_density_4level(pct: float) -> str:
+    """Classify 100m coverage % into 4 standard levels (<25%, 25-50%, 50-75%, >=75%)."""
+    if pct < 25.0:
+        return "Rất thấp"
+    if pct < 50.0:
+        return "Trung bình"
+    if pct < 75.0:
+        return "Cao"
+    return "Rất cao"
+
+
+def _extract_class_probs(
+    probs: np.ndarray,
+    melaleuca_class_id: int = 1,
+    grass_class_ids: Tuple[int, ...] = (2, 3),
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract (P(Melaleuca), P(Wetland Grass)) 2D arrays from (C, H, W) softmax probabilities."""
+    c_count = int(probs.shape[0])
+    if c_count == 4:
+        # 4-class U-Net outputs 0-based channels: 0->1 (Melaleuca), 1->2 (Grass), 2->3 (Water), 3->4 (Bare/Dike)
+        mel_p = np.asarray(probs[0], dtype=np.float32)
+        grass_p = np.asarray(probs[1], dtype=np.float32)
+    else:
+        mel_idx = min(max(0, int(melaleuca_class_id)), c_count - 1)
+        mel_p = np.asarray(probs[mel_idx], dtype=np.float32)
+        valid_g = [int(i) for i in grass_class_ids if 0 <= int(i) < c_count]
+        grass_p = np.asarray(probs[valid_g].sum(axis=0), dtype=np.float32) if valid_g else np.zeros_like(mel_p)
+    return mel_p, grass_p
+
+
+def refine_water_vs_dike(
+    pred_mask: np.ndarray,
+    mndwi: np.ndarray,
+    vv: np.ndarray,
+    bsi: np.ndarray,
+    mndwi_thr: float = -0.10,
+    vv_thr: float = -15.5,
+    bsi_thr: float = 0.08,
+) -> Tuple[np.ndarray, int]:
+    """Refine Water (3) vs Bare/Dike (4) pixels without touching Melaleuca (1) or Grass (2).
+
+    Promotes mixed 10 m canal/dike pixels to Water (3) when MNDWI > -0.10 or (VV < -15.5 dB and BSI < 0.08).
+    """
+    out = pred_mask.copy()
+    water_or_dike = (out == 3) | (out == 4)
+    promote_water = water_or_dike & (out == 4) & (
+        (mndwi > mndwi_thr) | ((vv < vv_thr) & (bsi < bsi_thr))
+    )
+    out[promote_water] = 3
+    return out, int(promote_water.sum())
+
+
 def compute_grid_density(
     mask: np.ndarray,
     valid: np.ndarray,
     transform,
     melaleuca_class_id: int = 1,
+    grass_class_ids: Tuple[int, ...] = (2, 3),
     cell_size_m: float = 100.0,
     pixel_size_m: float = 10.0,
+    aoi_mask: Optional[np.ndarray] = None,
+    min_aoi_fraction: float = 0.25,
+    probs: Optional[np.ndarray] = None,
 ) -> gpd.GeoDataFrame:
-    """Aggregate Melaleuca coverage percentage on a 100x100m grid in EPSG:32648 and reproject to EPSG:4326."""
+    """Aggregate hard & sub-pixel soft Melaleuca/grass coverage % on a grid in EPSG:32648, handling AOI boundary cells >=25%."""
     k = int(round(cell_size_m / pixel_size_m))
     height, width = mask.shape
     rows, cols = height // k, width // k
+    empty_cols = [
+        "melaleuca_pct",
+        "soft_density_pct",
+        "density_class",
+        "melaleuca_level4",
+        "wetland_grass_pct",
+        "soft_grass_density_pct",
+        "grass_density_class",
+        "grid_size_m",
+        "geometry",
+    ]
     if rows == 0 or cols == 0:
-        return gpd.GeoDataFrame(
-            columns=["melaleuca_pct", "density_class", "geometry"],
-            geometry="geometry",
-            crs=OUTPUT_CRS,
-        )
+        return gpd.GeoDataFrame(columns=empty_cols, geometry="geometry", crs=OUTPUT_CRS)
 
     h_crop, w_crop = rows * k, cols * k
-    mel = (mask[:h_crop, :w_crop] == melaleuca_class_id).reshape(rows, k, cols, k).sum(axis=(1, 3))
-    tot = valid[:h_crop, :w_crop].astype(np.int64).reshape(rows, k, cols, k).sum(axis=(1, 3))
+    eff_valid = np.asarray(valid[:h_crop, :w_crop], dtype=bool)
+    if aoi_mask is not None:
+        eff_valid = eff_valid & np.asarray(aoi_mask[:h_crop, :w_crop], dtype=bool)
+    m_crop = mask[:h_crop, :w_crop]
+    mel = ((m_crop == melaleuca_class_id) & eff_valid).reshape(rows, k, cols, k).sum(axis=(1, 3))
+    grass_mask = np.isin(m_crop, grass_class_ids) & eff_valid
+    grass = grass_mask.reshape(rows, k, cols, k).sum(axis=(1, 3))
+    tot = eff_valid.astype(np.int64).reshape(rows, k, cols, k).sum(axis=(1, 3))
 
-    keep_i, keep_j = np.where((tot > 0) & (mel > 0))
+    if probs is not None and probs.shape[1:] == mask.shape:
+        mel_p, grass_p = _extract_class_probs(probs, melaleuca_class_id=melaleuca_class_id, grass_class_ids=grass_class_ids)
+        mel_p_sum = np.where(eff_valid, mel_p[:h_crop, :w_crop], 0.0).reshape(rows, k, cols, k).sum(axis=(1, 3))
+        grass_p_sum = np.where(eff_valid, grass_p[:h_crop, :w_crop], 0.0).reshape(rows, k, cols, k).sum(axis=(1, 3))
+        # Filter ghost noise cells: require >=8% hard Melaleuca pixels or >=20% sub-pixel probability
+        has_mel = (mel >= np.maximum(1, np.round(0.08 * tot))) | (mel_p_sum >= 0.20 * tot)
+    else:
+        mel_p_sum = None
+        grass_p_sum = None
+        has_mel = mel > 0
+
+    min_aoi_px = int(round((k * k) * float(min_aoi_fraction))) if aoi_mask is not None else 1
+    keep_i, keep_j = np.where((tot >= max(1, min_aoi_px)) & has_mel)
     if len(keep_i) == 0:
-        return gpd.GeoDataFrame(
-            columns=["melaleuca_pct", "density_class", "geometry"],
-            geometry="geometry",
-            crs=OUTPUT_CRS,
-        )
+        return gpd.GeoDataFrame(columns=empty_cols, geometry="geometry", crs=OUTPUT_CRS)
 
     pcts = np.round((mel[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+    grass_pcts = np.round((grass[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+    if mel_p_sum is not None:
+        soft_pcts = np.round((mel_p_sum[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+        soft_grass_pcts = np.round((grass_p_sum[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+        # Blended hard + sub-pixel density removes bimodal 0/100 jumping
+        eff_pcts = np.round(0.5 * pcts + 0.5 * soft_pcts, 2)
+    else:
+        soft_pcts = pcts
+        soft_grass_pcts = grass_pcts
+        eff_pcts = pcts
     density_classes = [
         "Thưa" if pct < 30.0 else ("Trung bình" if pct < 60.0 else "Dày")
-        for pct in pcts
+        for pct in eff_pcts
     ]
+    mel_level4 = [classify_density_4level(float(pct)) for pct in eff_pcts]
+    grass_level4 = [classify_density_4level(float(gp)) for gp in grass_pcts]
 
-    geoms = []
-    for i, j in zip(keep_i, keep_j):
-        x0 = transform.c + float(j) * cell_size_m
-        y1 = transform.f - float(i) * cell_size_m
-        geoms.append(box(x0, y1 - cell_size_m, x0 + cell_size_m, y1))
+    x0 = transform.c + keep_j.astype(np.float64) * cell_size_m
+    y1 = transform.f - keep_i.astype(np.float64) * cell_size_m
+    geoms = shapely.box(x0, y1 - cell_size_m, x0 + cell_size_m, y1)
 
     gdf = gpd.GeoDataFrame(
         {
             "melaleuca_pct": pcts.astype(float),
+            "soft_density_pct": soft_pcts.astype(float),
             "density_class": density_classes,
+            "melaleuca_level4": mel_level4,
+            "wetland_grass_pct": grass_pcts.astype(float),
+            "soft_grass_density_pct": soft_grass_pcts.astype(float),
+            "grass_density_class": grass_level4,
+            "grid_size_m": int(round(cell_size_m)),
             "geometry": geoms,
         },
         crs=DEFAULT_CRS,
     )
     return gdf.to_crs(OUTPUT_CRS)
+
+
+def compute_wetland_grass_grid_density(
+    mask: np.ndarray,
+    valid: np.ndarray,
+    transform,
+    grass_class_ids: Tuple[int, ...] = (2, 3),
+    melaleuca_class_id: int = 1,
+    cell_size_m: float = 100.0,
+    pixel_size_m: float = 10.0,
+    aoi_mask: Optional[np.ndarray] = None,
+    min_aoi_fraction: float = 0.25,
+    probs: Optional[np.ndarray] = None,
+) -> gpd.GeoDataFrame:
+    """Aggregate hard & sub-pixel soft wetland grass coverage % on a grid in EPSG:32648."""
+    k = int(round(cell_size_m / pixel_size_m))
+    height, width = mask.shape
+    rows, cols = height // k, width // k
+    empty_cols = [
+        "wetland_grass_pct",
+        "soft_density_pct",
+        "grass_density_class",
+        "melaleuca_pct",
+        "soft_melaleuca_pct",
+        "grid_size_m",
+        "geometry",
+    ]
+    if rows == 0 or cols == 0:
+        return gpd.GeoDataFrame(columns=empty_cols, geometry="geometry", crs=OUTPUT_CRS)
+
+    h_crop, w_crop = rows * k, cols * k
+    eff_valid = np.asarray(valid[:h_crop, :w_crop], dtype=bool)
+    if aoi_mask is not None:
+        eff_valid = eff_valid & np.asarray(aoi_mask[:h_crop, :w_crop], dtype=bool)
+    m_crop = mask[:h_crop, :w_crop]
+    grass = (np.isin(m_crop, grass_class_ids) & eff_valid).reshape(rows, k, cols, k).sum(axis=(1, 3))
+    mel = ((m_crop == melaleuca_class_id) & eff_valid).reshape(rows, k, cols, k).sum(axis=(1, 3))
+    tot = eff_valid.astype(np.int64).reshape(rows, k, cols, k).sum(axis=(1, 3))
+
+    if probs is not None and probs.shape[1:] == mask.shape:
+        mel_p, grass_p = _extract_class_probs(probs, melaleuca_class_id=melaleuca_class_id, grass_class_ids=grass_class_ids)
+        grass_p_sum = np.where(eff_valid, grass_p[:h_crop, :w_crop], 0.0).reshape(rows, k, cols, k).sum(axis=(1, 3))
+        mel_p_sum = np.where(eff_valid, mel_p[:h_crop, :w_crop], 0.0).reshape(rows, k, cols, k).sum(axis=(1, 3))
+        has_grass = (grass > 0) | (grass_p_sum >= 0.05 * tot)
+    else:
+        grass_p_sum = None
+        mel_p_sum = None
+        has_grass = grass > 0
+
+    min_aoi_px = int(round((k * k) * float(min_aoi_fraction))) if aoi_mask is not None else 1
+    keep_i, keep_j = np.where((tot >= max(1, min_aoi_px)) & has_grass)
+    if len(keep_i) == 0:
+        return gpd.GeoDataFrame(columns=empty_cols, geometry="geometry", crs=OUTPUT_CRS)
+
+    grass_pcts = np.round((grass[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+    mel_pcts = np.round((mel[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+    if grass_p_sum is not None:
+        soft_grass_pcts = np.round((grass_p_sum[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+        soft_mel_pcts = np.round((mel_p_sum[keep_i, keep_j] / tot[keep_i, keep_j]) * 100.0, 2)
+    else:
+        soft_grass_pcts = grass_pcts
+        soft_mel_pcts = mel_pcts
+    grass_classes = [classify_density_4level(float(gp)) for gp in grass_pcts]
+
+    x0 = transform.c + keep_j.astype(np.float64) * cell_size_m
+    y1 = transform.f - keep_i.astype(np.float64) * cell_size_m
+    geoms = shapely.box(x0, y1 - cell_size_m, x0 + cell_size_m, y1)
+
+    gdf = gpd.GeoDataFrame(
+        {
+            "wetland_grass_pct": grass_pcts.astype(float),
+            "soft_density_pct": soft_grass_pcts.astype(float),
+            "grass_density_class": grass_classes,
+            "melaleuca_pct": mel_pcts.astype(float),
+            "soft_melaleuca_pct": soft_mel_pcts.astype(float),
+            "grid_size_m": int(round(cell_size_m)),
+            "geometry": geoms,
+        },
+        crs=DEFAULT_CRS,
+    )
+    return gdf.to_crs(OUTPUT_CRS)
+
+
+def write_geojson_fast(gdf: gpd.GeoDataFrame, out_path: str | Path) -> None:
+    """Write GeoDataFrame to GeoJSON using pyogrio C++ engine when available."""
+    try:
+        gdf.to_file(out_path, driver="GeoJSON", engine="pyogrio")
+    except Exception:
+        gdf.to_file(out_path, driver="GeoJSON")
+
+
+def export_smoothed_landcover_geojson(
+    mask: np.ndarray,
+    valid: np.ndarray,
+    transform,
+    class_mapping: Dict[int, str],
+    out_path: str,
+    smooth_contours: bool = True,
+) -> None:
+    """Export 10m classification mask as GeoJSON polygons using vectorized topology-preserving simplification."""
+    from rasterio.features import shapes as _raster_shapes
+    from shapely.geometry import shape as _to_shape
+
+    mask_u8 = np.where(valid & (mask > 0) & (mask != 255), mask, 0).astype(np.uint8)
+    geoms = []
+    cids = []
+    for geom_dict, val in _raster_shapes(mask_u8, mask=mask_u8 > 0, transform=transform):
+        cid = int(val)
+        if cid not in class_mapping:
+            continue
+        geoms.append(_to_shape(geom_dict))
+        cids.append(cid)
+
+    if not geoms:
+        Path(out_path).write_text('{"type": "FeatureCollection", "features": []}', encoding="utf-8")
+        return
+
+    arr_g = np.array(geoms, dtype=object)
+    areas = shapely.area(arr_g)
+    keep = (~shapely.is_empty(arr_g)) & (areas > 0)
+    if not np.any(keep):
+        Path(out_path).write_text('{"type": "FeatureCollection", "features": []}', encoding="utf-8")
+        return
+
+    arr_g = arr_g[keep]
+    areas = areas[keep]
+    cids_arr = np.asarray(cids, dtype=np.int32)[keep]
+
+    if smooth_contours:
+        big = areas >= 300.0
+        if np.any(big):
+            simp = shapely.simplify(arr_g[big], 4.5, preserve_topology=True)
+            ok_simp = (~shapely.is_empty(simp)) & (shapely.area(simp) > 0)
+            arr_g[big] = np.where(ok_simp, simp, arr_g[big])
+
+    gdf = gpd.GeoDataFrame(
+        {
+            "class_id": cids_arr.tolist(),
+            "class_name": [class_mapping[int(c)] for c in cids_arr],
+            "area_ha": np.round(areas / 10000.0, 4).tolist(),
+            "smoothed": bool(smooth_contours),
+            "geometry": arr_g,
+        },
+        crs=DEFAULT_CRS,
+    ).to_crs(OUTPUT_CRS)
+    write_geojson_fast(gdf, out_path)
 
 
 def save_rgba_overlay_png(
@@ -606,5 +939,8 @@ def save_classification_preview(
     out_png_path: str,
 ) -> List[float]:
     """Reproject uint8 mask to EPSG:4326 and write transparent RGBA preview PNG."""
-    rgba = CLASS_PALETTE_RGBA[np.clip(mask, 0, len(CLASS_PALETTE_RGBA) - 1)]
+    valid_vals = mask[mask != 255]
+    use_4 = valid_vals.size > 0 and int(valid_vals.max()) <= 4
+    palette = CLASS_PALETTE_4_RGBA if use_4 else CLASS_PALETTE_RGBA
+    rgba = palette[np.clip(mask, 0, len(palette) - 1)]
     return save_rgba_overlay_png(rgba, transform, out_png_path)

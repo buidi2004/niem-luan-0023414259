@@ -169,20 +169,39 @@ function getDeckColor(props, isCompare, alpha) {
   return [204, 204, 204, alpha];
 }
 
-function isWebGLAvailable() {
+// MapLibre GL v4 and deck.gl v9 (luma.gl) require WebGL2 — probing WebGL1 gives false
+// positives on machines that have WebGL1 but no WebGL2 (app then crashes later).
+// The probe context is always released so repeated mounts cannot exhaust the
+// browser's limited pool of active WebGL contexts ("Too many active WebGL contexts").
+function probeWebGL2() {
   try {
+    if (typeof window === "undefined" || !window.WebGL2RenderingContext) return false;
     const canvas = document.createElement("canvas");
-    return Boolean(
-      window.WebGLRenderingContext &&
-        (canvas.getContext("webgl") || canvas.getContext("experimental-webgl"))
-    );
+    const ctx = canvas.getContext("webgl2", {
+      antialias: false,
+      depth: false,
+      stencil: false,
+      failIfMajorPerformanceCaveat: false,
+    });
+    if (!ctx) return false;
+    try {
+      ctx.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      // Best-effort release; a leaked probe context is reclaimed with the canvas.
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
+function isWebGLAvailable() {
+  return probeWebGL2();
+}
+
 const DensityMap = memo(function DensityMap({
   densityGeojson,
+  densityLayerTarget = "melaleuca",
   compareData,
   aoiGeojson,
   basemap,
@@ -197,9 +216,19 @@ const DensityMap = memo(function DensityMap({
   previewBounds,
   s2RefUrl,
   s2FalseUrl,
+  s2SwirUrl,
   s2RgbUrl,
+  s2FalseTilesUrl,
+  s2RgbTilesUrl,
+  s2FalsePreviewUrl,
+  s2RgbPreviewUrl,
   s2RefBounds,
   s2RefKind = "false",
+  s2Opacity = 1.0,
+  swipeCompareEnabled = false,
+  swipeSplitPct = 50,
+  onChangeSwipeSplitPct,
+  labeledBlocksGeojson = null,
   seasonal = null,
   isPeekingRgb = false,
   onStartPeekRgb,
@@ -253,6 +282,7 @@ const DensityMap = memo(function DensityMap({
   overlapConflictIds = null,
   flyToRequest = null,
   focusTrigger,
+  activeReviewFeature = null,
 }) {
   const [viewState, setViewState] = useState(TRAM_CHIM_CENTER);
   const [selectedCell, setSelectedCell] = useState(null);
@@ -261,9 +291,40 @@ const DensityMap = memo(function DensityMap({
   const hoverListenersRef = useRef(new Set());
   const [mapError, setMapError] = useState("");
   const [webglUnavailable, setWebglUnavailable] = useState(() => !isWebGLAvailable());
+
+  const retryWebGL = useCallback(() => {
+    if (probeWebGL2()) {
+      setWebglUnavailable(false);
+      setMapError("");
+      return true;
+    }
+    return false;
+  }, []);
+
+  // A transient failure (GPU process restart, tab sleep, driver reset) must not latch the
+  // fallback for the whole session: while unavailable, re-probe periodically and whenever
+  // the tab becomes visible/focused again, and switch back to WebGL as soon as it recovers.
+  useEffect(() => {
+    if (!webglUnavailable) return undefined;
+    const retry = () => retryWebGL();
+    const timer = setInterval(retry, 30000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") retry();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, [webglUnavailable, retryWebGL]);
   const [legendCollapsed, setLegendCollapsed] = useState(false);
   const [s2SharpEnhance, setS2SharpEnhance] = useState(true);
-  const crispResampling = (viewState.zoom ?? 12) >= 15.2 ? "nearest" : "linear";
+  // Sentinel-2 is 10 m/pixel: past zoom ~14 each image pixel covers several screen pixels,
+  // so nearest-neighbour ("pixelated") turns the map into giant squares. Smooth resampling
+  // keeps water/field edges readable at every zoom level.
+  const crispResampling = "linear";
   const seasonalActive = Boolean(seasonal?.enabled);
   const effectiveHideAnalysis =
     hideAnalysisLayers || (seasonalActive && Boolean(seasonal?.hideDensityWhileViewing));
@@ -337,13 +398,14 @@ const DensityMap = memo(function DensityMap({
   const filteredGeojson = useMemo(() => {
     if (isCompare) return compareData.diff_geojson;
     if (!densityGeojson) return null;
+    if (densityLayerTarget === "grass") return densityGeojson;
     return {
       ...densityGeojson,
       features: (densityGeojson.features || []).filter(
         (f) => visibleClasses[f.properties?.density_class] !== false
       ),
     };
-  }, [isCompare, compareData, densityGeojson, visibleClasses]);
+  }, [isCompare, compareData, densityGeojson, visibleClasses, densityLayerTarget]);
 
   const aoiFeature = useMemo(() => {
     if (!aoiGeojson) return null;
@@ -384,7 +446,10 @@ const DensityMap = memo(function DensityMap({
     return pt ? [pt.lng, pt.lat] : null;
   }, []);
 
-  const lngLatToScreen = useCallback((lng, lat) => {
+  const lngLatToScreen = useCallback((lngOrPair, latArg) => {
+    const lng = Array.isArray(lngOrPair) ? lngOrPair[0] : lngOrPair;
+    const lat = Array.isArray(lngOrPair) ? lngOrPair[1] : latArg;
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
     const mapObj = mapRef.current?.getMap?.() || mapRef.current;
     if (!mapObj?.project) return null;
     const pt = mapObj.project([lng, lat]);
@@ -600,7 +665,7 @@ const DensityMap = memo(function DensityMap({
           "match",
           ["get", "class_id"],
           ...LABEL_CLASSES.flatMap((c) => [c.id, getEffectiveLabelColor(c.id, { s2RefKind, syncSatelliteColors })]),
-          "#ff9800",
+          "#9333ea",
         ],
         "fill-opacity": syncSatelliteColors && s2RefKind !== "none" ? 0.24 : 0.18,
       },
@@ -620,7 +685,7 @@ const DensityMap = memo(function DensityMap({
                 "match",
                 ["get", "class_id"],
                 ...LABEL_CLASSES.flatMap((c) => [c.id, c.color]),
-                "#ff9800",
+                "#9333ea",
               ],
         "line-width": syncSatelliteColors && s2RefKind !== "none" ? 1.6 : 2,
       },
@@ -668,6 +733,29 @@ const DensityMap = memo(function DensityMap({
         },
       };
     }
+    if (densityLayerTarget === "grass") {
+      return {
+        id: "density-layer",
+        type: "fill",
+        paint: {
+          "fill-color": [
+            "match",
+            ["get", "grass_density_class"],
+            "Rất thấp",
+            "#f0f4c3",
+            "Trung bình",
+            "#cddc39",
+            "Cao",
+            "#9e9d24",
+            "Rất cao",
+            "#558b2f",
+            "#cccccc",
+          ],
+          "fill-opacity": hideDensityFill ? 0 : opacity,
+          "fill-outline-color": hideDensityFill ? "rgba(255,255,255,0.55)" : "#33691e",
+        },
+      };
+    }
     return {
       id: "density-layer",
       type: "fill",
@@ -687,7 +775,7 @@ const DensityMap = memo(function DensityMap({
         "fill-outline-color": hideDensityFill ? "rgba(255,255,255,0.55)" : "#0d3b12",
       },
     };
-  }, [isCompare, opacity, hideDensityFill]);
+  }, [isCompare, opacity, hideDensityFill, densityLayerTarget]);
 
   const boundsToQuad = (bounds) => {
     if (!bounds || bounds.length !== 4) return null;
@@ -714,26 +802,38 @@ const DensityMap = memo(function DensityMap({
 
   const s2FalsePaint = useMemo(
     () => ({
-      "raster-opacity": s2RefKind === "false" ? 1 : 0,
+      "raster-opacity": s2RefKind === "false" ? s2Opacity : 0,
       "raster-opacity-transition": OVERLAY_TRANSITION_ZERO,
       "raster-fade-duration": 0,
       "raster-resampling": crispResampling,
       "raster-contrast": s2SharpEnhance ? 0.14 : 0,
       "raster-saturation": s2SharpEnhance ? 0.08 : 0,
     }),
-    [s2RefKind, crispResampling, s2SharpEnhance]
+    [s2RefKind, s2Opacity, crispResampling, s2SharpEnhance]
+  );
+
+  const s2SwirPaint = useMemo(
+    () => ({
+      "raster-opacity": s2RefKind === "swir" ? s2Opacity : 0,
+      "raster-opacity-transition": OVERLAY_TRANSITION_ZERO,
+      "raster-fade-duration": 0,
+      "raster-resampling": crispResampling,
+      "raster-contrast": s2SharpEnhance ? 0.14 : 0,
+      "raster-saturation": s2SharpEnhance ? 0.08 : 0,
+    }),
+    [s2RefKind, s2Opacity, crispResampling, s2SharpEnhance]
   );
 
   const s2RgbPaint = useMemo(
     () => ({
-      "raster-opacity": s2RefKind === "rgb" ? 1 : 0,
+      "raster-opacity": s2RefKind === "rgb" ? s2Opacity : 0,
       "raster-opacity-transition": OVERLAY_TRANSITION_ZERO,
       "raster-fade-duration": 0,
       "raster-resampling": crispResampling,
       "raster-contrast": s2SharpEnhance ? 0.16 : 0,
       "raster-saturation": s2SharpEnhance ? 0.18 : 0,
     }),
-    [s2RefKind, crispResampling, s2SharpEnhance]
+    [s2RefKind, s2Opacity, crispResampling, s2SharpEnhance]
   );
 
   const seasonalContrast = s2SharpEnhance ? (seasonal?.colorMode === "rgb" ? 0.14 : 0.12) : 0;
@@ -793,15 +893,15 @@ const DensityMap = memo(function DensityMap({
     if (!mapObj || !mapObj.isStyleLoaded?.() || !mapObj.getLayer?.("basemap-raster-layer")) return;
     const bmCfg = getBasemapConfig(basemap);
     const z = viewState.zoom ?? 12;
-    const resampling = z > (bmCfg.maxNativeZoom ?? 16) + 0.15 || z >= 15.2 ? "nearest" : "linear";
-    const enhanceSat = basemap === "satellite" && s2SharpEnhance;
+    const resampling = z > (bmCfg.maxNativeZoom ?? 18) + 1.5 ? "nearest" : "linear";
+    const enhanceSat = (basemap === "satellite" || basemap === "esri_satellite") && s2SharpEnhance;
     const key = `${basemap}:${resampling}:${enhanceSat ? 1 : 0}`;
     if (basemapPaintRef.current === key) return;
     basemapPaintRef.current = key;
     try {
       mapObj.setPaintProperty("basemap-raster-layer", "raster-resampling", resampling);
-      mapObj.setPaintProperty("basemap-raster-layer", "raster-contrast", enhanceSat ? 0.14 : 0);
-      mapObj.setPaintProperty("basemap-raster-layer", "raster-saturation", enhanceSat ? 0.12 : 0);
+      mapObj.setPaintProperty("basemap-raster-layer", "raster-contrast", enhanceSat ? 0.16 : 0);
+      mapObj.setPaintProperty("basemap-raster-layer", "raster-saturation", enhanceSat ? 0.14 : 0);
     } catch {
       basemapPaintRef.current = "";
     }
@@ -942,10 +1042,10 @@ const DensityMap = memo(function DensityMap({
   }, [showWebLabels, selectedLabelId, labelGeojson]);
 
   const labelCountsByClass = useMemo(() => {
-    const counts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0 };
+    const counts = { 1: 0, 2: 0, 3: 0, 4: 0 };
     for (const f of labelGeojson?.features || []) {
       const c = Number(f?.properties?.class_id || 0);
-      if (c >= 1 && c <= 7) counts[c] += 1;
+      if (c >= 1 && c <= 4) counts[c] += 1;
     }
     return counts;
   }, [labelGeojson]);
@@ -992,7 +1092,7 @@ const DensityMap = memo(function DensityMap({
       const sign = Number(props.delta_pct) > 0 ? "+" : "";
       return (
         <>
-          <strong>Biến động ô 100×100m</strong>
+          <strong>Biến động ô {props.grid_size_m || 50}×{props.grid_size_m || 50}m</strong>
           <div>
             Kỳ gốc → Kỳ đích: <strong>{props.base_pct}% → {props.target_pct}%</strong>
           </div>
@@ -1004,13 +1104,20 @@ const DensityMap = memo(function DensityMap({
     }
     return (
       <>
-        <strong>Ô lưới 100×100m (1 ha)</strong>
+        <strong>Ô lưới {props.grid_size_m || 50}×{props.grid_size_m || 50}m</strong>
         <div>
-          Mật độ tràm: <strong>{props.melaleuca_pct}%</strong>
+          Mật độ tràm: <strong>{props.melaleuca_pct ?? 0}%</strong> ({props.melaleuca_level4 || props.density_class})
         </div>
-        <div>
-          Phân loại: <strong>{props.density_class}</strong>
-        </div>
+        {props.soft_density_pct !== undefined && (
+          <div>
+            Mật độ mềm (Sub-pixel): <strong>{props.soft_density_pct}%</strong>
+          </div>
+        )}
+        {props.wetland_grass_pct !== undefined && (
+          <div>
+            Cỏ ngập nước: <strong>{props.wetland_grass_pct}%</strong> ({props.grass_density_class})
+          </div>
+        )}
       </>
     );
   };
@@ -1111,7 +1218,10 @@ const DensityMap = memo(function DensityMap({
                 onSelectCell={setSelectedCell}
                 onDeckError={(err) => {
                   const msg = err?.message || "Lỗi khởi tạo chế độ 3D WebGL";
-                  if (msg.toLowerCase().includes("webgl")) {
+                  const lower = msg.toLowerCase();
+                  // Only a context-creation failure means WebGL is truly unavailable; other
+                  // deck.gl errors (e.g. transient GPU resets) must not latch the 2D fallback.
+                  if (lower.includes("webgl") && lower.includes("context")) {
                     setWebglUnavailable(true);
                   }
                   setMapError(msg);
@@ -1119,10 +1229,16 @@ const DensityMap = memo(function DensityMap({
                 }}
                 onMapError={(evt) => {
                   const msg = evt?.error?.message || "Không tải được nền bản đồ";
+                  const lower = msg.toLowerCase();
+                  const typeStr = `${evt?.type || ""} ${evt?.error?.type || ""}`;
+                  if (typeStr.includes("webglcontextlost") || lower.includes("context lost")) {
+                    // Transient: MapLibre usually restores by itself; never latch for a lost context.
+                    setMapError("Mất ngữ cảnh WebGL tạm thời — đang chờ khôi phục, nếu không sẽ tự thử lại.");
+                    return;
+                  }
                   if (
-                    evt?.type === "webglcontextcreationerror" ||
-                    evt?.error?.type === "webglcontextcreationerror" ||
-                    msg.toLowerCase().includes("webgl")
+                    typeStr.includes("webglcontextcreationerror") ||
+                    (lower.includes("webgl") && lower.includes("creat"))
                   ) {
                     setWebglUnavailable(true);
                     setMapError("Trình duyệt chưa bật WebGL — đã tự chuyển sang bản đồ 2D dự phòng.");
@@ -1206,10 +1322,15 @@ const DensityMap = memo(function DensityMap({
             }}
             onError={(evt) => {
               const msg = evt?.error?.message || "Không khởi tạo được WebGL hoặc nền bản đồ";
+              const lower = msg.toLowerCase();
+              const typeStr = `${evt?.type || ""} ${evt?.error?.type || ""}`;
+              if (typeStr.includes("webglcontextlost") || lower.includes("context lost")) {
+                setMapError("Mất ngữ cảnh WebGL tạm thời — đang chờ khôi phục, nếu không sẽ tự thử lại.");
+                return;
+              }
               if (
-                evt?.type === "webglcontextcreationerror" ||
-                evt?.error?.type === "webglcontextcreationerror" ||
-                msg.toLowerCase().includes("webgl")
+                typeStr.includes("webglcontextcreationerror") ||
+                (lower.includes("webgl") && lower.includes("creat"))
               ) {
                 setWebglUnavailable(true);
                 setMapError("Trình duyệt chưa bật WebGL — đã tự chuyển sang bản đồ 2D dự phòng.");
@@ -1222,39 +1343,127 @@ const DensityMap = memo(function DensityMap({
             <ScaleControl position="bottom-left" unit="metric" />
 
             {!hideAnalysisLayers && seasonalActive && seasonal?.layerA?.url && seasonalACoords && (
-              <Source
-                id="seasonal-a-src"
-                type="image"
-                url={seasonal.layerA.url}
-                coordinates={seasonalACoords}
-              >
-                <Layer id="seasonal-a-layer" type="raster" paint={seasonalAPaint} />
-              </Source>
+              seasonal.layerA.tilesUrl ? (
+                <Source
+                  key={`sa-${seasonal.layerA.tilesUrl}`}
+                  id="seasonal-a-src"
+                  type="raster"
+                  tiles={[seasonal.layerA.tilesUrl]}
+                  tileSize={256}
+                  bounds={seasonal.layerA.meta.bounds}
+                  minzoom={8}
+                  maxzoom={19}
+                >
+                  <Layer id="seasonal-a-layer" type="raster" paint={seasonalAPaint} />
+                </Source>
+              ) : (
+                <Source
+                  key={`sa-img-${seasonal.layerA.url}`}
+                  id="seasonal-a-src"
+                  type="image"
+                  url={seasonal.layerA.url}
+                  coordinates={seasonalACoords}
+                >
+                  <Layer id="seasonal-a-layer" type="raster" paint={seasonalAPaint} />
+                </Source>
+              )
             )}
 
             {!hideAnalysisLayers &&
               seasonalActive &&
               seasonal?.layerB?.url &&
               seasonalBCoords && (
-                <Source
-                  id="seasonal-b-src"
-                  type="image"
-                  url={seasonal.layerB.url}
-                  coordinates={seasonalBCoords}
-                >
-                  <Layer id="seasonal-b-layer" type="raster" paint={seasonalBPaint} />
-                </Source>
+                seasonal.layerB.tilesUrl ? (
+                  <Source
+                    key={`sb-${seasonal.layerB.tilesUrl}`}
+                    id="seasonal-b-src"
+                    type="raster"
+                    tiles={[seasonal.layerB.tilesUrl]}
+                    tileSize={256}
+                    bounds={seasonal.layerB.meta.bounds}
+                    minzoom={8}
+                    maxzoom={19}
+                  >
+                    <Layer id="seasonal-b-layer" type="raster" paint={seasonalBPaint} />
+                  </Source>
+                ) : (
+                  <Source
+                    key={`sb-img-${seasonal.layerB.url}`}
+                    id="seasonal-b-src"
+                    type="image"
+                    url={seasonal.layerB.url}
+                    coordinates={seasonalBCoords}
+                  >
+                    <Layer id="seasonal-b-layer" type="raster" paint={seasonalBPaint} />
+                  </Source>
+                )
               )}
 
-            {(s2FalseUrl || s2RefUrl) && s2RefCoordinates && (
-              <Source id="s2-ref-false" type="image" url={s2FalseUrl || s2RefUrl} coordinates={s2RefCoordinates}>
-                <Layer id="s2-ref-false-layer" type="raster" paint={s2FalsePaint} />
+            {(s2RefKind === "false" || isPeekingRgb) && s2RefBounds && (s2FalseTilesUrl || s2FalseUrl || s2RefUrl) && (
+              s2FalseTilesUrl ? (
+                <Source
+                  key={`s2f-${s2FalseTilesUrl}`}
+                  id="s2-ref-false"
+                  type="raster"
+                  tiles={[s2FalseTilesUrl]}
+                  tileSize={256}
+                  bounds={s2RefBounds}
+                  minzoom={8}
+                  maxzoom={19}
+                >
+                  <Layer id="s2-ref-false-layer" type="raster" paint={s2FalsePaint} />
+                </Source>
+              ) : s2RefCoordinates ? (
+                <Source id="s2-ref-false" type="image" url={s2FalseUrl || s2RefUrl} coordinates={s2RefCoordinates}>
+                  <Layer id="s2-ref-false-layer" type="raster" paint={s2FalsePaint} />
+                </Source>
+              ) : null
+            )}
+
+            {s2RefKind === "swir" && s2SwirUrl && s2RefCoordinates && (
+              <Source id="s2-ref-swir" type="image" url={s2SwirUrl} coordinates={s2RefCoordinates}>
+                <Layer id="s2-ref-swir-layer" type="raster" paint={s2SwirPaint} />
               </Source>
             )}
 
-            {s2RgbUrl && s2RefCoordinates && (
-              <Source id="s2-ref-rgb" type="image" url={s2RgbUrl} coordinates={s2RefCoordinates}>
-                <Layer id="s2-ref-rgb-layer" type="raster" paint={s2RgbPaint} />
+            {s2RefKind === "rgb" && s2RefBounds && (s2RgbTilesUrl || s2RgbUrl) && (
+              s2RgbTilesUrl ? (
+                <Source
+                  key={`s2r-${s2RgbTilesUrl}`}
+                  id="s2-ref-rgb"
+                  type="raster"
+                  tiles={[s2RgbTilesUrl]}
+                  tileSize={256}
+                  bounds={s2RefBounds}
+                  minzoom={8}
+                  maxzoom={19}
+                >
+                  <Layer id="s2-ref-rgb-layer" type="raster" paint={s2RgbPaint} />
+                </Source>
+              ) : s2RefCoordinates ? (
+                <Source id="s2-ref-rgb" type="image" url={s2RgbUrl} coordinates={s2RefCoordinates}>
+                  <Layer id="s2-ref-rgb-layer" type="raster" paint={s2RgbPaint} />
+                </Source>
+              ) : null
+            )}
+
+            {labeledBlocksGeojson && (
+              <Source id="labeled-1km-blocks" type="geojson" data={labeledBlocksGeojson}>
+                <Layer
+                  id="labeled-1km-blocks-fill"
+                  type="fill"
+                  paint={{ "fill-color": "#0ea5e9", "fill-opacity": 0.05 }}
+                />
+                <Layer
+                  id="labeled-1km-blocks-line"
+                  type="line"
+                  paint={{
+                    "line-color": "#0284c7",
+                    "line-width": 1.25,
+                    "line-opacity": 0.55,
+                    "line-dasharray": [4, 3],
+                  }}
+                />
               </Source>
             )}
 
@@ -1391,6 +1600,27 @@ const DensityMap = memo(function DensityMap({
               </Source>
             )}
 
+            {activeReviewFeature && (
+              <Source id="disagreement-review-data" type="geojson" data={activeReviewFeature}>
+                <Layer
+                  id="disagreement-review-fill"
+                  type="fill"
+                  paint={{
+                    "fill-color": "#f43f5e",
+                    "fill-opacity": 0.24,
+                  }}
+                />
+                <Layer
+                  id="disagreement-review-outline"
+                  type="line"
+                  paint={{
+                    "line-color": "#facc15",
+                    "line-width": 3,
+                  }}
+                />
+              </Source>
+            )}
+
             {selectedCell && (
               <Popup
                 longitude={selectedCell.longitude}
@@ -1421,7 +1651,7 @@ const DensityMap = memo(function DensityMap({
         >
           <img
             ref={splitImgRef}
-            src={seasonal.layerB.url}
+            src={seasonal.layerB.previewUrl || seasonal.layerB.url}
             alt="Ảnh GEE Kỳ B 10m"
             decoding="async"
             draggable={false}
@@ -1429,6 +1659,7 @@ const DensityMap = memo(function DensityMap({
               position: "absolute",
               top: 0,
               left: 0,
+              maxWidth: "none",
               transformOrigin: "0 0",
               imageRendering: crispResampling === "nearest" ? "pixelated" : "auto",
               filter: s2SharpEnhance
@@ -1457,6 +1688,131 @@ const DensityMap = memo(function DensityMap({
           />
         )}
 
+      {swipeCompareEnabled &&
+        !effective3D &&
+        s2RefBounds &&
+        (s2RgbUrl || s2FalseUrl) &&
+        (() => {
+          const nw = lngLatToScreen(s2RefBounds[0], s2RefBounds[3]);
+          const se = lngLatToScreen(s2RefBounds[2], s2RefBounds[1]);
+          if (!nw || !se) return null;
+          const imgW = Math.max(1, se[0] - nw[0]);
+          const imgH = Math.max(1, se[1] - nw[1]);
+          const rightUrl =
+            seasonal?.layerB?.previewUrl ||
+            seasonal?.layerB?.url ||
+            (s2RefKind === "rgb"
+              ? s2FalsePreviewUrl || s2FalseUrl || s2RefUrl
+              : s2RgbPreviewUrl || s2RgbUrl);
+          if (!rightUrl) return null;
+          const leftLabel = s2RefKind === "rgb" ? "RGB Thật" : "B8-B4-B3 (Mùa khô)";
+          const rightLabel = seasonal?.layerB?.url ? "Mùa lũ / Kỳ B" : s2RefKind === "rgb" ? "B8-B4-B3" : "RGB Thật";
+          return (
+            <>
+              <div
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  clipPath: `inset(0 0 0 ${swipeSplitPct}%)`,
+                  pointerEvents: "none",
+                  zIndex: 3,
+                  overflow: "hidden",
+                }}
+              >
+                <img
+                  src={rightUrl}
+                  alt={rightLabel}
+                  draggable={false}
+                  style={{
+                    position: "absolute",
+                    left: nw[0],
+                    top: nw[1],
+                    width: imgW,
+                    height: imgH,
+                    maxWidth: "none",
+                    imageRendering: crispResampling === "nearest" ? "pixelated" : "auto",
+                    pointerEvents: "none",
+                  }}
+                />
+              </div>
+              <div
+                data-map-ui="true"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const wrap = mapWrapRef.current;
+                  if (!wrap || !onChangeSwipeSplitPct) return;
+                  const onMove = (ev) => {
+                    const rect = wrap.getBoundingClientRect();
+                    const pct = Math.max(5, Math.min(95, ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+                    onChangeSwipeSplitPct(Math.round(pct));
+                  };
+                  const onUp = () => {
+                    window.removeEventListener("pointermove", onMove);
+                    window.removeEventListener("pointerup", onUp);
+                  };
+                  window.addEventListener("pointermove", onMove);
+                  window.addEventListener("pointerup", onUp);
+                }}
+                title="Kéo trái/phải để so sánh 2 lớp ảnh ngay khi vẽ nhãn"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: `${swipeSplitPct}%`,
+                  width: 3,
+                  background: "#f59e0b",
+                  boxShadow: "0 0 6px rgba(0,0,0,0.45)",
+                  cursor: "ew-resize",
+                  zIndex: 12,
+                  transform: "translateX(-50%)",
+                }}
+              >
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "50%",
+                    left: "50%",
+                    transform: "translate(-50%, -50%)",
+                    background: "#f59e0b",
+                    color: "#111827",
+                    fontSize: 11,
+                    fontWeight: 800,
+                    padding: "4px 6px",
+                    borderRadius: 999,
+                    whiteSpace: "nowrap",
+                    boxShadow: "0 2px 6px rgba(0,0,0,0.3)",
+                  }}
+                >
+                  ⇄
+                </div>
+              </div>
+              <div
+                style={{
+                  position: "absolute",
+                  top: 52,
+                  left: "50%",
+                  transform: "translateX(-50%)",
+                  zIndex: 12,
+                  pointerEvents: "none",
+                  display: "flex",
+                  gap: 10,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  background: "rgba(15, 23, 42, 0.78)",
+                  color: "#f8fafc",
+                  padding: "3px 10px",
+                  borderRadius: 999,
+                }}
+              >
+                <span>◀ {leftLabel}</span>
+                <span style={{ color: "#fbbf24" }}>|</span>
+                <span>{rightLabel} ▶</span>
+              </div>
+            </>
+          );
+        })()}
+
       {(mapError || webglUnavailable) && (
         <div
           style={{
@@ -1478,6 +1834,27 @@ const DensityMap = memo(function DensityMap({
           }}
         >
           {mapError || "Trình duyệt đang tắt WebGL — đang dùng bản đồ 2D dự phòng."}
+          {webglUnavailable && (
+            <button
+              type="button"
+              onClick={retryWebGL}
+              style={{
+                display: "block",
+                margin: "6px auto 0",
+                padding: "3px 10px",
+                fontSize: 11,
+                fontWeight: 700,
+                borderRadius: 4,
+                border: "1px solid #795548",
+                background: "#fff",
+                color: "#795548",
+                cursor: "pointer",
+                pointerEvents: "auto",
+              }}
+            >
+              ↻ Thử lại WebGL
+            </button>
+          )}
         </div>
       )}
 
@@ -2244,6 +2621,7 @@ const DensityMap = memo(function DensityMap({
       {/* Bottom-right Legend */}
       <div
         data-map-ui="true"
+        data-tour="map-legend"
         style={{
           position: "absolute",
           bottom: hideAnalysisLayers ? 16 : 28,
@@ -2306,7 +2684,7 @@ const DensityMap = memo(function DensityMap({
             </div>
             {!legendCollapsed && (
               <>
-                <div style={{ display: "grid", gridTemplateColumns: "46px 14px 1fr 40px", gap: "3px 6px", alignItems: "center", fontSize: 9.5, color: "#64748b", marginBottom: 3, padding: "0 4px" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "46px 28px 1fr 42px", gap: "3px 6px", alignItems: "center", fontSize: 9.5, color: "#64748b", marginBottom: 3, padding: "0 4px" }}>
                   <span>Ảnh S2</span>
                   <span>Nhãn</span>
                   <span>Màu vệ tinh → Cách khoanh</span>
@@ -2328,7 +2706,7 @@ const DensityMap = memo(function DensityMap({
                         onClick={() => onPickLabelClass?.(lc.id)}
                         style={{
                           display: "grid",
-                          gridTemplateColumns: "46px 14px 1fr 40px",
+                          gridTemplateColumns: "46px 28px 1fr 42px",
                           gap: 6,
                           alignItems: "center",
                           textAlign: "left",
@@ -2392,7 +2770,7 @@ const DensityMap = memo(function DensityMap({
         ) : (
           <>
             <div style={{ fontWeight: 600, marginBottom: 6 }}>
-              {isCompare ? "Biến động mật độ (2 kỳ)" : "Mật độ rừng tràm (100×100m)"}
+              {isCompare ? "Biến động mật độ (2 kỳ)" : "Mật độ rừng tràm (50×50m)"}
             </div>
             {(isCompare
               ? [
@@ -2422,16 +2800,13 @@ const DensityMap = memo(function DensityMap({
             ))}
             {!isCompare && showClassification && previewPngUrl && (
               <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid #e0e0e0", fontSize: 11 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Lớp phủ 10m (7 lớp)</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Lớp phủ 10m (4 lớp)</div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "3px 8px" }}>
                   {[
-                    { label: "Rừng tràm", color: "#1b5e20" },
-                    { label: "Cỏ / Lúa ma", color: "#8bc34a" },
-                    { label: "Đồng cỏ năng", color: "#cddc39" },
-                    { label: "Sen / Súng", color: "#e91e63" },
-                    { label: "Mặt nước", color: "#03a9f4" },
-                    { label: "Đất trống", color: "#8d6e63" },
-                    { label: "Đê / Kênh", color: "#ff9800" },
+                    { label: "Rừng tràm", color: "#16a34a" },
+                    { label: "Cỏ ngập nước", color: "#facc15" },
+                    { label: "Mặt nước", color: "#0284c7" },
+                    { label: "Đất trống / Đê kênh", color: "#9333ea" },
                   ].map((lc) => (
                     <div key={lc.label} style={{ display: "flex", alignItems: "center", gap: 5 }}>
                       <span style={{ width: 11, height: 11, background: lc.color, display: "inline-block", borderRadius: 2 }} />

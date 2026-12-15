@@ -10,6 +10,19 @@ export const BASEMAPS = [
   {
     id: "satellite",
     label: "Vệ tinh",
+    tiles: [
+      "https://mt0.google.com/vt/lyrs=s&hl=vi&x={x}&y={y}&z={z}",
+      "https://mt1.google.com/vt/lyrs=s&hl=vi&x={x}&y={y}&z={z}",
+      "https://mt2.google.com/vt/lyrs=s&hl=vi&x={x}&y={y}&z={z}",
+      "https://mt3.google.com/vt/lyrs=s&hl=vi&x={x}&y={y}&z={z}",
+    ],
+    tileUrl: "https://mt1.google.com/vt/lyrs=s&hl=vi&x={x}&y={y}&z={z}",
+    maxNativeZoom: 20,
+    attribution: "Google Satellite HD",
+  },
+  {
+    id: "esri_satellite",
+    label: "Vệ tinh Esri",
     tileUrl:
       "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     maxNativeZoom: 18,
@@ -52,7 +65,7 @@ export function buildMapLibreRasterStyle(basemapId) {
     sources: {
       "basemap-raster": {
         type: "raster",
-        tiles: [cfg.tileUrl],
+        tiles: cfg.tiles || [cfg.tileUrl],
         tileSize: 256,
         maxzoom: cfg.maxNativeZoom,
         attribution: cfg.attribution,
@@ -64,7 +77,7 @@ export function buildMapLibreRasterStyle(basemapId) {
         type: "raster",
         source: "basemap-raster",
         minzoom: 0,
-        maxzoom: 20,
+        maxzoom: 22,
         paint: {
           "raster-fade-duration": 0,
           "raster-resampling": "linear",

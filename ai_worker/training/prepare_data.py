@@ -26,7 +26,7 @@ from worker.geo_utils import (
     validate_label_vector,
     vector_to_mask,
 )
-from worker.inference import CLASS_PALETTE_RGBA, DEFAULT_CRS, OUTPUT_CRS
+from worker.inference import CLASS_PALETTE_4_RGBA, CLASS_PALETTE_RGBA, DEFAULT_CRS, OUTPUT_CRS
 
 DEFAULT_TRAM_CHIM_AOI = {
     "type": "Polygon",
@@ -111,13 +111,13 @@ def write_qgis_label_qml(out_qml: str) -> str:
     """Write a QGIS .qml style with ValueMap dropdown (0..7) and matching category colors."""
     palette_hex = {
         0: "#607d8b",
-        1: "#1b5e20",
-        2: "#8bc34a",
+        1: "#16a34a",
+        2: "#facc15",
         3: "#cddc39",
         4: "#e91e63",
-        5: "#03a9f4",
+        5: "#0284c7",
         6: "#8d6e63",
-        7: "#ff9800",
+        7: "#9333ea",
     }
     categories_xml = []
     symbols_xml = []
@@ -211,12 +211,12 @@ def write_false_color_tiff_qml(out_qml: str) -> str:
 
 
 def summarize_mask_classes(mask_path: str) -> Dict[str, int]:
-    """Count labeled pixels per class ID (1..7) in a rasterized mask TIFF."""
+    """Count labeled pixels per class ID (1..4) in a rasterized mask TIFF."""
     with rasterio.open(mask_path) as msrc:
         mask = msrc.read(1)
     return {
         f"{cid}:{CLASS_MAPPING[cid]}": int((mask == cid).sum())
-        for cid in range(1, 8)
+        for cid in range(1, 5)
     }
 
 
@@ -237,7 +237,11 @@ def export_mask_overlay_png(image_path: str, mask_path: str, out_png_path: str) 
             scaled = np.clip((band - lo) / max(1e-6, hi - lo), 0.0, 1.0) * 255.0
             rgb_u8[..., ch] = scaled.astype(np.uint8)
 
-    overlay = CLASS_PALETTE_RGBA[np.clip(mask, 0, len(CLASS_PALETTE_RGBA) - 1)]
+    is_4class = int(mask[mask < 255].max()) <= 4 if np.any(mask < 255) else True
+    pal = CLASS_PALETTE_4_RGBA if is_4class else CLASS_PALETTE_RGBA
+    max_cid = 4 if is_4class else 7
+    palette_idx = np.where((mask >= 1) & (mask <= max_cid), mask, 0)
+    overlay = pal[palette_idx]
     alpha = (overlay[..., 3:4].astype(np.float32) / 255.0) * 0.65
     blended = (rgb_u8.astype(np.float32) * (1.0 - alpha) + overlay[..., :3].astype(np.float32) * alpha)
     out_path = Path(out_png_path)
@@ -247,26 +251,40 @@ def export_mask_overlay_png(image_path: str, mask_path: str, out_png_path: str) 
 
 
 def export_s2_reference_overlays(reference_tiff_path: str, out_dir: str) -> Dict[str, object]:
-    """Export EPSG:4326 Sentinel-2 RGB and False-Color PNG overlays for Mini QGIS web digitizing."""
+    """Export EPSG:4326 Sentinel-2 RGB, False-Color (B8-B4-B3), and SWIR (B11-B8-B4) PNGs (dry + flood) for Mini QGIS."""
+    from rasterio.features import rasterize
     from rasterio.transform import array_bounds
     from rasterio.warp import Resampling, calculate_default_transform, reproject
+    from shapely.geometry import shape
+    from shapely.ops import transform as shapely_transform
+    from pyproj import Transformer
 
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    with rasterio.open(reference_tiff_path) as src:
-        src_crs = src.crs or DEFAULT_CRS
-        dst_transform, dst_w, dst_h = calculate_default_transform(
-            src_crs, OUTPUT_CRS, src.width, src.height, *src.bounds
-        )
-        # 1-based band indices: 1=B2, 2=B3, 3=B4, 4=B8
-        b2 = src.read(1)
-        b3 = src.read(2)
-        b4 = src.read(3)
-        b8 = src.read(4)
-        valid = np.isfinite(b2) & np.isfinite(b4) & ((b2 + b3 + b4) > 0)
+    aoi_path = Path(reference_tiff_path).resolve().parents[1] / "tram_chim_aoi.geojson"
+    aoi_geom_wgs = None
+    if aoi_path.is_file():
+        try:
+            aoi_fc = json.loads(aoi_path.read_text(encoding="utf-8"))
+            aoi_raw = aoi_fc["features"][0]["geometry"] if aoi_fc.get("type") == "FeatureCollection" else aoi_fc
+            aoi_geom_wgs = shape(aoi_raw)
+        except Exception:
+            aoi_geom_wgs = None
 
-        def _render(bands_tuple, out_png):
-            rgba = np.zeros((dst_h, dst_w, 4), dtype=np.uint8)
+    def _render_scene(tif_path: str, prefix: str) -> tuple:
+        with rasterio.open(tif_path) as src:
+            src_crs = src.crs or DEFAULT_CRS
+            dst_transform, dst_w, dst_h = calculate_default_transform(
+                src_crs, OUTPUT_CRS, src.width, src.height, *src.bounds
+            )
+            # 1-based band indices verified against S2 stack: 1=B2, 2=B3, 3=B4, 4=B8, 5=B11
+            b2 = src.read(1).astype(np.float32)
+            b3 = src.read(2).astype(np.float32)
+            b4 = src.read(3).astype(np.float32)
+            b8 = src.read(4).astype(np.float32)
+            b11 = src.read(5).astype(np.float32) if src.count >= 5 else b8
+            valid = np.isfinite(b2) & np.isfinite(b4) & np.isfinite(b8) & ((b2 + b3 + b4) > 0)
+
             valid_dst = np.zeros((dst_h, dst_w), dtype=np.uint8)
             reproject(
                 source=valid.astype(np.uint8),
@@ -277,36 +295,113 @@ def export_s2_reference_overlays(reference_tiff_path: str, out_dir: str) -> Dict
                 dst_crs=OUTPUT_CRS,
                 resampling=Resampling.nearest,
             )
-            for idx, band in enumerate(bands_tuple):
-                dst_band = np.zeros((dst_h, dst_w), dtype=np.float32)
+
+            # Compute 2%-98% percentiles strictly inside AOI polygon (fallback to valid_dst > 0)
+            aoi_dst = valid_dst > 0
+            if aoi_geom_wgs is not None:
+                try:
+                    aoi_mask = rasterize(
+                        [(aoi_geom_wgs, 1)],
+                        out_shape=(dst_h, dst_w),
+                        transform=dst_transform,
+                        fill=0,
+                        dtype="uint8",
+                    ) > 0
+                    if np.any(aoi_mask & aoi_dst):
+                        aoi_dst = aoi_mask & aoi_dst
+                except Exception:
+                    pass
+
+            def _reproj(band_arr: np.ndarray) -> np.ndarray:
+                dst_b = np.zeros((dst_h, dst_w), dtype=np.float32)
                 reproject(
-                    source=band.astype(np.float32),
-                    destination=dst_band,
+                    source=band_arr,
+                    destination=dst_b,
                     src_transform=src.transform,
                     src_crs=src_crs,
                     dst_transform=dst_transform,
                     dst_crs=OUTPUT_CRS,
                     resampling=Resampling.nearest,
                 )
-                good = valid_dst > 0
-                if np.any(good):
-                    lo, hi = np.percentile(dst_band[good], [2, 98])
-                    scaled = np.clip((dst_band - lo) / max(1e-6, hi - lo), 0.0, 1.0) * 255.0
-                    rgba[..., idx] = scaled.astype(np.uint8)
-            rgba[..., 3] = np.where(valid_dst > 0, 255, 0).astype(np.uint8)
-            Image.fromarray(rgba, mode="RGBA").save(out_png, format="PNG")
+                return dst_b
 
-        rgb_path = out_root / "ref_s2_2025_rgb.png"
-        false_path = out_root / "ref_s2_2025_false.png"
-        bounds_path = out_root / "ref_s2_2025_bounds.json"
-        _render((b4, b3, b2), rgb_path)
-        _render((b8, b4, b3), false_path)
+            d_b2, d_b3, d_b4, d_b8, d_b11 = _reproj(b2), _reproj(b3), _reproj(b4), _reproj(b8), _reproj(b11)
+            good_px = valid_dst > 0
 
-        west, south, east, north = array_bounds(dst_h, dst_w, dst_transform)
-        bounds = [round(float(west), 6), round(float(south), 6), round(float(east), 6), round(float(north), 6)]
-        bounds_path.write_text(json.dumps({"bounds": bounds}), encoding="utf-8")
+            def _stretch_channel(arr: np.ndarray, lo: float, hi: float, gamma: float = 1.0) -> np.ndarray:
+                norm = np.clip((arr - lo) / max(1e-6, hi - lo), 0.0, 1.0)
+                if gamma != 1.0:
+                    norm = np.power(norm, gamma)
+                return np.clip(norm * 255.0, 0.0, 255.0).astype(np.uint8)
 
-    return {"rgb_png": str(rgb_path), "false_png": str(false_path), "bounds": bounds}
+            def _save_rgba(r_u8: np.ndarray, g_u8: np.ndarray, b_u8: np.ndarray, out_png: Path) -> None:
+                rgba = np.zeros((dst_h, dst_w, 4), dtype=np.uint8)
+                rgba[..., 0] = r_u8
+                rgba[..., 1] = g_u8
+                rgba[..., 2] = b_u8
+                rgba[..., 3] = np.where(good_px, 255, 0).astype(np.uint8)
+                Image.fromarray(rgba, mode="RGBA").save(out_png, format="PNG")
+
+            # 1. RGB (B4-B3-B2): joint visible-band percentile inside AOI
+            vis_vals = np.concatenate([d_b4[aoi_dst], d_b3[aoi_dst], d_b2[aoi_dst]]) if np.any(aoi_dst) else np.array([150.0, 1800.0])
+            rgb_lo = max(120.0, float(np.percentile(vis_vals, 2)))
+            rgb_hi = min(2600.0, max(1400.0, float(np.percentile(vis_vals, 98))))
+            rgb_path = out_root / f"{prefix}_rgb.png"
+            _save_rgba(
+                _stretch_channel(d_b4, rgb_lo, rgb_hi, gamma=0.92),
+                _stretch_channel(d_b3, rgb_lo, rgb_hi, gamma=0.92),
+                _stretch_channel(d_b2, rgb_lo, rgb_hi, gamma=0.92),
+                rgb_path,
+            )
+
+            # 2. False Color (B8-B4-B3): keep B3/B4 on a bounded joint scale so NIR (B8) renders rich red, never neon cyan
+            b8_lo = max(100.0, float(np.percentile(d_b8[aoi_dst], 2))) if np.any(aoi_dst) else 200.0
+            b8_hi = max(2400.0, float(np.percentile(d_b8[aoi_dst], 98))) if np.any(aoi_dst) else 3600.0
+            vis_43 = np.concatenate([d_b4[aoi_dst], d_b3[aoi_dst]]) if np.any(aoi_dst) else np.array([200.0, 1800.0])
+            v43_lo = max(150.0, float(np.percentile(vis_43, 2)))
+            v43_hi = max(1850.0, float(np.percentile(vis_43, 98)))
+            false_path = out_root / f"{prefix}_false.png"
+            _save_rgba(
+                _stretch_channel(d_b8, b8_lo, b8_hi, gamma=0.95),
+                _stretch_channel(d_b4, v43_lo, v43_hi, gamma=1.0),
+                _stretch_channel(d_b3, v43_lo, v43_hi, gamma=1.0),
+                false_path,
+            )
+
+            # 3. SWIR (B11-B8-B4): water black, Melaleuca dark green, grass bright green, bare/dike magenta-orange
+            b11_lo = max(80.0, float(np.percentile(d_b11[aoi_dst], 2))) if np.any(aoi_dst) else 150.0
+            b11_hi = max(2200.0, float(np.percentile(d_b11[aoi_dst], 98))) if np.any(aoi_dst) else 3200.0
+            swir_path = out_root / f"{prefix}_swir.png"
+            _save_rgba(
+                _stretch_channel(d_b11, b11_lo, b11_hi, gamma=0.95),
+                _stretch_channel(d_b8, b8_lo, b8_hi, gamma=0.95),
+                _stretch_channel(d_b4, v43_lo, v43_hi, gamma=1.0),
+                swir_path,
+            )
+
+            west, south, east, north = array_bounds(dst_h, dst_w, dst_transform)
+            bounds = [round(float(west), 6), round(float(south), 6), round(float(east), 6), round(float(north), 6)]
+            return bounds, {"rgb_png": str(rgb_path), "false_png": str(false_path), "swir_png": str(swir_path)}
+
+    bounds, dry_paths = _render_scene(reference_tiff_path, "ref_s2_2025")
+    bounds_path = out_root / "ref_s2_2025_bounds.json"
+    bounds_path.write_text(json.dumps({"bounds": bounds}), encoding="utf-8")
+
+    # Also render 2025 flood season overlays if s2_flood.tif is available in multiyear_manifest.json
+    manifest_p = Path(reference_tiff_path).resolve().parent / "cache" / "multiyear_manifest.json"
+    flood_paths: Dict[str, str] = {}
+    if manifest_p.is_file():
+        try:
+            manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            flood_rel = manifest.get("by_year", {}).get("2025", {}).get("files", {}).get("s2_flood", {}).get("path")
+            if flood_rel:
+                flood_p = Path(flood_rel) if Path(flood_rel).is_absolute() else (Path(reference_tiff_path).resolve().parents[2] / flood_rel)
+                if flood_p.is_file():
+                    _, flood_paths = _render_scene(str(flood_p), "ref_s2_2025_flood")
+        except Exception:
+            pass
+
+    return {**dry_paths, "flood": flood_paths, "bounds": bounds}
 
 
 def generate_multisource_labels(
@@ -612,7 +707,7 @@ def tile_image_and_mask(
             for x in x_starts:
                 win = Window(x, y, patch_size, patch_size)
                 msk_patch = msrc.read(1, window=win)
-                labeled_px = int((msk_patch > 0).sum())
+                labeled_px = int(((msk_patch >= 1) & (msk_patch <= 7)).sum())
                 if labeled_px == 0 or (min_labeled_ratio > 0 and float(labeled_px / msk_patch.size) < min_labeled_ratio):
                     continue
                 img_patch = src.read(window=win)

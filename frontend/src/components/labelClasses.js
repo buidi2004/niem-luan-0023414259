@@ -1,6 +1,6 @@
 export const MIN_LABEL_AREA_M2 = 300;
 export const RECOMMENDED_MIN_AREA_M2 = 400;
-export const RECOMMENDED_SAMPLES_PER_CLASS = 15;
+export const RECOMMENDED_SAMPLES_PER_CLASS = 10;
 export const DEFAULT_S2_GRID_ORIGIN = [105.479115, 10.761052];
 
 const M_PER_DEG_LAT = 110612.0;
@@ -10,65 +10,38 @@ export const LABEL_CLASSES = [
   {
     id: 1,
     name: "Rừng tràm",
-    color: "#1b5e20",
-    colorHint: "Đỏ thẫm / Nâu sậm",
-    drawAction: "Khoanh vùng lõi nhám",
+    color: "#16a34a",
+    colorHint: "Đỏ thẫm / Nâu sậm nhám",
+    drawAction: "Khoanh vùng lõi tán tràm",
     s2False: { lo: "#2f140f", mid: "#40211d", hi: "#5a322c" },
     s2Rgb: { lo: "#171415", mid: "#211d1f", hi: "#332d30" },
   },
   {
     id: 2,
-    name: "Cỏ / Lúa ma - Cỏ ống",
-    color: "#8bc34a",
-    colorHint: "Đỏ tươi chói, rất mướt",
-    drawAction: "Khoanh mảng lớn",
+    name: "Cỏ ngập nước",
+    color: "#facc15",
+    colorHint: "Đỏ tươi / Hồng mượt (Cỏ ống, Lúa ma, Cỏ năng, Sen/Súng)",
+    drawAction: "Khoanh mảng thảm cỏ ngập nước",
     s2False: { lo: "#9c173b", mid: "#b72948", hi: "#d24158" },
     s2Rgb: { lo: "#1f3720", mid: "#29482b", hi: "#3b613e" },
   },
   {
     id: 3,
-    name: "Đồng cỏ năng",
-    color: "#cddc39",
-    colorHint: "Đỏ hồng xỉn / Rêu nâu",
-    drawAction: "Khoanh lõi đồng màu",
-    s2False: { lo: "#35512c", mid: "#456744", hi: "#578f66" },
-    s2Rgb: { lo: "#503532", mid: "#674441", hi: "#7e5753" },
+    name: "Mặt nước",
+    color: "#0284c7",
+    colorHint: "Đen thui / Xanh đen đặc kịt",
+    drawAction: "Khoanh kênh rạch, lung ngập nước",
+    s2False: { lo: "#091522", mid: "#112233", hi: "#1b3347" },
+    s2Rgb: { lo: "#0d1a24", mid: "#172a38", hi: "#243b4d" },
   },
   {
     id: 4,
-    name: "Sen / Súng / Thủy sinh",
-    color: "#e91e63",
-    colorHint: "Rêu thẫm xen trũng nước",
-    drawAction: "Khoanh giữa ô trũng",
-    s2False: { lo: "#1c3318", mid: "#2b4023", hi: "#3c4d32" },
-    s2Rgb: { lo: "#2d191b", mid: "#402326", hi: "#533235" },
-  },
-  {
-    id: 5,
-    name: "Mặt nước",
-    color: "#03a9f4",
-    colorHint: "Đen thui / Xanh đen đặc kịt",
-    drawAction: "Khoanh giữa hồ / kênh",
-    s2False: { lo: "#00445f", mid: "#006d8e", hi: "#038db4" },
-    s2Rgb: { lo: "#4f6c66", mid: "#6d8e87", hi: "#87a9a2" },
-  },
-  {
-    id: 6,
-    name: "Đất trống / Đất cháy",
-    color: "#8d6e63",
-    colorHint: "Xanh lá xỉn / Trắng đục đốm",
-    drawAction: "Khoanh vùng lõi khô",
-    s2False: { lo: "#044354", mid: "#286b7b", hi: "#51a0a9" },
-    s2Rgb: { lo: "#546258", mid: "#6b7b6f", hi: "#849488" },
-  },
-  {
-    id: 7,
-    name: "Đê / Kênh / Công trình",
-    color: "#ff9800",
-    colorHint: "Vệt trắng sáng / Xanh lơ",
-    drawAction: "Dùng Đường dọc vệt",
-    s2False: { lo: "#535768", mid: "#6e9fa4", hi: "#87ffff" },
-    s2Rgb: { lo: "#7f847f", mid: "#9fa49f", hi: "#bfc4bf" },
+    name: "Đất trống / Đê kênh",
+    color: "#9333ea",
+    colorHint: "Sáng / Nâu tím / Tuyến đê thẳng",
+    drawAction: "Khoanh đất lộ, vết cháy, tuyến đê",
+    s2False: { lo: "#6d5044", mid: "#8d6e63", hi: "#bcaaa4" },
+    s2Rgb: { lo: "#5c4d42", mid: "#796556", hi: "#a1887f" },
   },
 ];
 
@@ -702,12 +675,12 @@ function normalizeAsciiText(val) {
 }
 
 export function resolveImportedClassId(props, fallbackClassId = 1) {
-  const fb = Math.min(7, Math.max(1, Number(fallbackClassId) || 1));
+  const fb = Math.min(4, Math.max(1, Number(fallbackClassId) || 1));
   if (!props || typeof props !== "object") return { classId: fb, normalized: false };
   const primary = props.class_id;
   if (primary !== undefined && primary !== null && String(primary).trim() !== "") {
     const n = Number(primary);
-    if (Number.isFinite(n) && n >= 1 && n <= 7) {
+    if (Number.isFinite(n) && n >= 1 && n <= 4) {
       return { classId: Math.round(n), normalized: false };
     }
   }
@@ -717,23 +690,20 @@ export function resolveImportedClassId(props, fallbackClassId = 1) {
   ];
   const keywords = [
     [["rung tram", "tram", "melaleuca"], 1],
-    [["lua ma", "co ong", "co /", "grass"], 2],
-    [["co nang", "eleocharis"], 3],
-    [["sen", "sung", "thuy sinh", "lotus"], 4],
-    [["mat nuoc", "nuoc", "water"], 5],
-    [["dat trong", "dat chay", "chay", "bare", "soil"], 6],
-    [["de", "kenh", "cong trinh", "canal", "dyke", "road"], 7],
+    [["co ngap nuoc", "lua ma", "co ong", "co nang", "eleocharis", "sen", "sung", "thuy sinh", "lotus", "grass"], 2],
+    [["mat nuoc", "nuoc", "water"], 3],
+    [["dat trong", "dat chay", "chay", "bare", "soil", "de", "kenh", "cong trinh", "canal", "dyke", "road"], 4],
   ];
   for (let i = 0; i < aliasKeys.length; i += 1) {
     const k = aliasKeys[i];
     const v = props[k];
     if (v === undefined || v === null || String(v).trim() === "") continue;
     const num = Number(v);
-    if (Number.isFinite(num) && num >= 1 && num <= 7) {
+    if (Number.isFinite(num) && num >= 1 && num <= 4) {
       return { classId: Math.round(num), normalized: k !== "class_id" };
     }
     const text = normalizeAsciiText(v);
-    const m = text.match(/^\s*([1-7])\b/);
+    const m = text.match(/^\s*([1-4])\b/);
     if (m) return { classId: Number(m[1]), normalized: true };
     for (let j = 0; j < keywords.length; j += 1) {
       if (keywords[j][0].some((kw) => text.includes(kw))) {

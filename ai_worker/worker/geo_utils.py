@@ -19,12 +19,9 @@ from shapely.validation import explain_validity, make_valid
 CLASS_MAPPING: Dict[int, str] = {
     0: "Background / Unclassified",
     1: "Rừng tràm",
-    2: "Cỏ / Lúa ma - Cỏ ống",
-    3: "Đồng cỏ năng",
-    4: "Sen / Súng / Thủy sinh",
-    5: "Mặt nước",
-    6: "Đất trống / Đất cháy",
-    7: "Đê / Kênh / Công trình",
+    2: "Cỏ ngập nước",
+    3: "Mặt nước",
+    4: "Đất trống / Đê kênh",
 }
 
 VN2000_DONGTHAP_PROJ4 = (
@@ -55,7 +52,7 @@ def _resolve_vector_crs(gdf: gpd.GeoDataFrame, vector_path: str) -> gpd.GeoDataF
 
 
 def _parse_class_id(value: Any) -> Optional[int]:
-    """Parse integer class label in [0, 7] or return None when missing/invalid."""
+    """Parse integer class label in [0, 4] or return None when missing/invalid."""
     if value is None or pd.isna(value):
         return None
     try:
@@ -65,7 +62,7 @@ def _parse_class_id(value: Any) -> Optional[int]:
         if not num.is_integer():
             return None
         cls_id = int(num)
-        return cls_id if 0 <= cls_id <= 7 else None
+        return cls_id if 0 <= cls_id <= 4 else None
     except (TypeError, ValueError):
         return None
 
@@ -128,8 +125,8 @@ def validate_label_vector(
     invalid_geoms: List[Dict[str, Any]] = []
     invalid_classes: List[Dict[str, Any]] = []
     outside_bounds: List[int] = []
-    per_class_polys = {k: 0 for k in range(1, 8)}
-    per_class_ha = {k: 0.0 for k in range(1, 8)}
+    per_class_polys = {k: 0 for k in range(1, 5)}
+    per_class_ha = {k: 0.0 for k in range(1, 5)}
     valid_count = 0
 
     for idx, row in gdf.iterrows():
@@ -157,13 +154,13 @@ def validate_label_vector(
             continue
 
         valid_count += 1
-        if 1 <= cls_id <= 7:
+        if 1 <= cls_id <= 4:
             per_class_polys[cls_id] = per_class_polys.get(cls_id, 0) + 1
             per_class_ha[cls_id] = round(per_class_ha.get(cls_id, 0.0) + geom.area / 10000.0, 2)
 
     low_sample_classes = [
         {"class_id": k, "name": CLASS_MAPPING[k], "polygons": per_class_polys[k], "area_ha": per_class_ha[k]}
-        for k in range(1, 8)
+        for k in range(1, 5)
         if 0 < per_class_polys[k] < 3 or per_class_ha[k] < 0.5
     ]
 
@@ -228,21 +225,22 @@ def vector_to_mask(
 
     if strict and bad_rows:
         raise ValueError(
-            f"Phát hiện {len(bad_rows)} polygon có '{class_col}' rỗng hoặc ngoài 0..7 (dòng: {bad_rows[:10]}). "
+            f"Phát hiện {len(bad_rows)} polygon có '{class_col}' rỗng hoặc ngoài 0..4 (dòng: {bad_rows[:10]}). "
             "Vui lòng sửa trên QGIS trước khi rasterize."
         )
     if not records:
-        raise ValueError(f"Không có polygon nhãn hợp lệ (0..7) nào trong {vector_path}")
+        raise ValueError(f"Không có polygon nhãn hợp lệ (0..4) nào trong {vector_path}")
 
     # Burn larger base polygons first so small canals, dykes, and ponds overlay cleanly on top.
+    ignore_val = 255
     records.sort(key=lambda item: item[2], reverse=True)
     if all_touched_small:
         base_shapes = [(geom, cls_id) for geom, cls_id, area, is_line in records if area >= 400.0 and cls_id != 7 and not is_line]
         small_shapes = [(geom, cls_id) for geom, cls_id, area, is_line in records if area < 400.0 or cls_id == 7 or is_line]
         mask = (
-            rasterize(shapes=base_shapes, out_shape=out_shape, transform=transform, fill=0, dtype="uint8")
+            rasterize(shapes=base_shapes, out_shape=out_shape, transform=transform, fill=ignore_val, dtype="uint8")
             if base_shapes
-            else np.zeros(out_shape, dtype=np.uint8)
+            else np.full(out_shape, ignore_val, dtype=np.uint8)
         )
         if small_shapes:
             mask = rasterize(
@@ -258,7 +256,7 @@ def vector_to_mask(
             shapes=shapes,
             out_shape=out_shape,
             transform=transform,
-            fill=0,
+            fill=ignore_val,
             dtype="uint8",
         )
 
@@ -269,7 +267,7 @@ def vector_to_mask(
             "driver": "GTiff",
             "count": 1,
             "dtype": "uint8",
-            "nodata": 0,
+            "nodata": ignore_val,
             "compress": "deflate",
             "tiled": True,
             "blockxsize": 256,
@@ -341,7 +339,7 @@ def diagnose_label_spectral_consistency(
             poly_warn.append(
                 f"pha tạp nhiều màu (std NDVI={std_ndvi:.2f}): dễ dính ranh giới 2 lớp — hãy khoanh gọn vào vùng lõi đồng màu"
             )
-        if cls_id in {5, 6} and mean_ndvi >= 0.42:
+        if cls_id in {3, 4} and mean_ndvi >= 0.42:
             poly_warn.append(
                 f"lệch ảnh nền: gán '{CLASS_MAPPING[cls_id]}' nhưng Sentinel-2 kỳ 2025 đang có cây/cỏ xanh (NDVI={mean_ndvi:.2f})"
             )
@@ -465,20 +463,14 @@ def _crop_bounds_grid(
 
 
 def _guess_cluster_class_id(b3: float, b4: float, b8: float, ndvi: float, mndwi: float) -> int:
-    """Provide sensible initial class_id guess (1..7) for an unsupervised K-Means color cluster."""
+    """Provide sensible initial 4-class guess (1..4) for an unsupervised K-Means color cluster."""
     if mndwi > -0.05 or ndvi < 0.16:
-        return 5  # Mặt nước
+        return 3  # Mặt nước
     if ndvi >= 0.44 and mndwi < -0.20 and b3 <= 680.0 and b4 <= 720.0 and 1100.0 <= b8 <= 2850.0:
         return 1  # Rừng tràm
-    if ndvi >= 0.50 and mndwi < -0.10:
-        return 2  # Cỏ / Lúa ma
-    if 0.22 <= ndvi < 0.55 and -0.25 <= mndwi <= 0.05:
-        return 4  # Sen / Súng / Thủy sinh
-    if ndvi >= 0.24:
-        return 3  # Đồng cỏ năng
-    if b4 >= 1050.0:
-        return 7  # Đê / Công trình sáng
-    return 6  # Đất trống / cháy
+    if ndvi >= 0.22:
+        return 2  # Cỏ ngập nước (Cỏ ống, Lúa ma, Cỏ năng, Sen/Súng)
+    return 4  # Đất trống / Đê kênh
 
 
 def _vectorize_mask_balanced(
@@ -675,18 +667,14 @@ def auto_cluster_region_from_raster(
     if bands.shape[0] < 4:
         raise ValueError("Ảnh Sentinel-2 thiếu kênh B3, B4, B8 để phân cụm K-Means.")
 
-    # Band indices in tramchim_2025_dry.tif: [B2=0, B3=1, B4=2, B8=3, B11=4, NDVI=5, MNDWI=6]
     b3, b4, b8 = bands[1], bands[2], bands[3]
     valid = np.isfinite(b8) & np.isfinite(b4) & np.isfinite(b3) & ((b8 + b4 + b3) > 0)
     if int(valid.sum()) < max(4, requested_k):
         raise ValueError("Khung vừa vẽ có quá ít pixel hợp lệ để phân cụm màu K-Means.")
 
-    if bands.shape[0] >= 7:
-        ndvi, mndwi = bands[5], bands[6]
-    else:
-        b11 = bands[4] if bands.shape[0] >= 5 else b8
-        ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
-        mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
+    b11 = bands[4] if bands.shape[0] >= 5 else b8
+    ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
+    mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
 
     feats_2d = np.stack([b8[valid], b4[valid], b3[valid]], axis=1)
     k = min(requested_k, len(np.unique(feats_2d, axis=0)))
@@ -767,78 +755,44 @@ def _score_spectral_classes(
     raw[1] = max(0.05, s1)
     reasons[1] = f"NDVI={mean_ndvi:.2f}, NIR B8={mean_b8:.0f}, B3={mean_b3:.0f} (tán sẫm, nhám)"
 
-    # 2: Cỏ / Lúa ma - Cỏ ống (đỏ tươi/hồng sáng, NIR rất cao >=2350 hoặc mịn đều)
+    # 2: Cỏ ngập nước (gom Cỏ ống, Lúa ma, Cỏ năng, Sen/Súng: đỏ tươi/hồng mượt, NDVI >= 0.24)
     s2 = (
-        0.50
-        + 2.4 * _gauss(mean_ndvi, 0.68, 0.15)
-        + 2.0 * _gauss(mean_b8, 3200.0, 750.0)
-        + 1.0 * _gauss(mean_b3, 760.0, 180.0)
-        + (0.45 if rel_tex < 0.09 else -0.15)
-        + (0.4 if mean_b8 >= 2450.0 and mean_ndvi >= 0.48 else 0.0)
-        - (2.0 if mean_ndvi < 0.32 or mean_mndwi > -0.05 else 0.0)
+        0.55
+        + 2.2 * _gauss(mean_ndvi, 0.52, 0.20)
+        + 1.6 * _gauss(mean_b8, 2500.0, 900.0)
+        + 1.0 * _gauss(mean_b3, 720.0, 200.0)
+        + (0.45 if rel_tex < 0.09 else -0.10)
+        - (2.0 if mean_ndvi < 0.20 or mean_mndwi > 0.02 else 0.0)
     )
     raw[2] = max(0.05, s2)
-    reasons[2] = f"NDVI={mean_ndvi:.2f} cao, NIR B8={mean_b8:.0f} sáng (đỏ tươi / hồng mịn)"
+    reasons[2] = f"NDVI={mean_ndvi:.2f}, NIR B8={mean_b8:.0f} (thảm cỏ ngập nước / thủy sinh)"
 
-    # 3: Đồng cỏ năng (hồng xám/nâu lốm đốm: NDVI trung bình 0.22..0.52, khô-ẩm nhẹ)
+    # 3: Mặt nước (xanh đen/thẫm: MNDWI > -0.05, NDVI rất thấp, B8 thấp)
     s3 = (
-        0.50
-        + 2.3 * _gauss(mean_ndvi, 0.36, 0.12)
-        + 1.3 * _gauss(mean_mndwi, -0.18, 0.14)
-        + 0.9 * _gauss(mean_b8, 1950.0, 520.0)
-        - (1.4 if mean_ndvi >= 0.56 or mean_ndvi < 0.16 else 0.0)
-    )
-    raw[3] = max(0.05, s3)
-    reasons[3] = f"NDVI={mean_ndvi:.2f} trung bình, MNDWI={mean_mndwi:.2f} (hồng xám / lốm đốm)"
-
-    # 4: Sen / Súng / Thủy sinh (lá nổi xen mặt nước trũng)
-    s4 = (
         0.45
-        + 2.1 * _gauss(mean_ndvi, 0.32, 0.14)
-        + 2.1 * _gauss(mean_mndwi, -0.06, 0.12)
-        + 0.8 * _gauss(mean_b8, 1550.0, 600.0)
-        - (1.5 if mean_mndwi < -0.25 or mean_ndvi < 0.10 else 0.0)
-    )
-    raw[4] = max(0.05, s4)
-    reasons[4] = f"NDVI={mean_ndvi:.2f} lẫn nước ẩm MNDWI={mean_mndwi:.2f} (thực vật nổi)"
-
-    # 5: Mặt nước (xanh đen/thẫm: MNDWI > -0.05, NDVI rất thấp, B8 thấp)
-    s5 = (
-        0.40
         + 2.6 * _gauss(mean_mndwi, 0.25, 0.24)
         + 2.0 * _gauss(mean_ndvi, -0.08, 0.18)
         + 1.2 * _gauss(mean_b8, 450.0, 380.0)
         + (0.9 if is_line and mean_mndwi > -0.18 else 0.0)
         - (2.0 if mean_ndvi >= 0.36 and mean_mndwi < -0.15 else 0.0)
     )
-    raw[5] = max(0.05, s5)
-    reasons[5] = f"MNDWI={mean_mndwi:.2f}, NDVI={mean_ndvi:.2f}, B8={mean_b8:.0f} (mặt nước)"
+    raw[3] = max(0.05, s3)
+    reasons[3] = f"MNDWI={mean_mndwi:.2f}, NDVI={mean_ndvi:.2f}, B8={mean_b8:.0f} (mặt nước)"
 
-    # 6: Đất trống / Đất cháy (NDVI < 0.24, khô MNDWI < -0.05, B4 vừa)
-    s6 = (
-        0.40
-        + 2.2 * _gauss(mean_ndvi, 0.12, 0.10)
-        + 1.4 * _gauss(mean_mndwi, -0.22, 0.14)
-        + 1.0 * _gauss(mean_b4, 820.0, 260.0)
-        - (1.6 if mean_ndvi >= 0.34 or mean_mndwi >= -0.02 else 0.0)
+    # 4: Đất trống / Đê kênh (NDVI thấp < 0.24, khô MNDWI < -0.05, phản xạ B4 sáng/tuyến đê)
+    s4 = (
+        0.45
+        + 2.2 * _gauss(mean_ndvi, 0.14, 0.12)
+        + 1.5 * _gauss(mean_mndwi, -0.22, 0.15)
+        + 1.1 * _gauss(mean_b4, 980.0, 380.0)
+        + (1.0 if is_line and mean_mndwi <= -0.12 else 0.0)
+        - (1.8 if mean_ndvi >= 0.36 or mean_mndwi >= -0.02 else 0.0)
     )
-    raw[6] = max(0.05, s6)
-    reasons[6] = f"NDVI={mean_ndvi:.2f} thấp, khô MNDWI={mean_mndwi:.2f} (đất trống/cháy)"
-
-    # 7: Đê / Kênh / Công trình (tuyến dài hoặc phản xạ sáng B4 >= 1050)
-    s7 = (
-        0.35
-        + 1.9 * _gauss(mean_b4, 1350.0, 350.0)
-        + 1.3 * _gauss(mean_ndvi, 0.18, 0.14)
-        + (1.2 if is_line and mean_mndwi <= -0.12 else 0.0)
-        + (0.9 if mean_b4 >= 1050.0 else 0.0)
-        - (1.4 if mean_ndvi >= 0.50 else 0.0)
-    )
-    raw[7] = max(0.05, s7)
-    reasons[7] = (
-        f"Dạng tuyến / phản xạ sáng B4={mean_b4:.0f}, NDVI={mean_ndvi:.2f}"
+    raw[4] = max(0.05, s4)
+    reasons[4] = (
+        f"Dạng tuyến / phản xạ sáng B4={mean_b4:.0f}, NDVI={mean_ndvi:.2f} (đất trống / đê kênh)"
         if is_line or mean_b4 >= 1000.0
-        else f"B4={mean_b4:.0f}, NDVI={mean_ndvi:.2f}"
+        else f"NDVI={mean_ndvi:.2f} thấp, khô MNDWI={mean_mndwi:.2f} (đất trống / đê kênh)"
     )
 
     exps = {k: math.exp(v * 1.45) for k, v in raw.items()}
@@ -930,12 +884,8 @@ def inspect_label_geometry(
     b4 = ctx_data[2][sel_px_mask]
     b8 = ctx_data[3][sel_px_mask]
     b11 = ctx_data[4][sel_px_mask]
-    if ctx_data.shape[0] >= 7:
-        ndvi = ctx_data[5][sel_px_mask]
-        mndwi = ctx_data[6][sel_px_mask]
-    else:
-        ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
-        mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
+    ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
+    mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
     ndmi = (b8 - b11) / (b8 + b11 + 1e-6)
 
     mean_ndvi = float(np.nanmean(ndvi))
@@ -965,19 +915,29 @@ def inspect_label_geometry(
     if model is not None:
         _, probs_chw, _, model_used = classify_with_probs(ctx_data, model, device=device)
         if probs_chw is not None:
-            raw_u = {c: float(np.nanmean(probs_chw[c][sel_px_mask])) for c in range(1, 8)}
+            if probs_chw.shape[0] == 5:
+                raw_u = {c: float(np.nanmean(probs_chw[c][sel_px_mask])) for c in range(1, 5)}
+            elif probs_chw.shape[0] >= 8:
+                raw_u = {
+                    1: float(np.nanmean(probs_chw[1][sel_px_mask])),
+                    2: float(np.nanmean((probs_chw[2] + probs_chw[3] + probs_chw[4])[sel_px_mask])),
+                    3: float(np.nanmean(probs_chw[5][sel_px_mask])),
+                    4: float(np.nanmean((probs_chw[6] + probs_chw[7])[sel_px_mask])),
+                }
+            else:
+                raw_u = {}
             u_sum = sum(raw_u.values())
             if u_sum > 1e-6:
-                unet_probs_map = {c: raw_u[c] / u_sum for c in range(1, 8)}
+                unet_probs_map = {c: raw_u[c] / u_sum for c in range(1, 5)}
 
     combined: Dict[int, float] = {}
-    for c in range(1, 8):
+    for c in range(1, 5):
         if unet_probs_map is not None:
             combined[c] = 0.55 * spectral_probs[c] + 0.45 * unet_probs_map[c]
         else:
             combined[c] = spectral_probs[c]
     comb_sum = sum(combined.values()) or 1.0
-    combined = {c: combined[c] / comb_sum for c in range(1, 8)}
+    combined = {c: combined[c] / comb_sum for c in range(1, 5)}
 
     ranked = sorted(combined.items(), key=lambda kv: kv[1], reverse=True)
     suggestions = [
@@ -1098,12 +1058,8 @@ def magic_wand_region_grow(
     if not valid[sr, sc]:
         raise ValueError("Điểm vừa click rơi vào vùng NoData ngoài ranh ảnh.")
 
-    if bands.shape[0] >= 7:
-        ndvi = bands[5]
-        mndwi = bands[6]
-    else:
-        ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
-        mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
+    ndvi = (b8 - b4) / (b8 + b4 + 1e-6)
+    mndwi = (b3 - b11) / (b3 + b11 + 1e-6)
 
     # Normalize [NIR B8, SWIR1 B11, NDVI] to uint8 for fixed-range OpenCV region growing.
     b8_u8 = np.clip(b8 / 4500.0, 0.0, 1.0) * 255.0
@@ -1244,7 +1200,7 @@ def repair_and_filter_label_vector(
         if geom is None or geom.is_empty:
             continue
         is_linear = geom.geom_type in {"LineString", "MultiLineString", "Point"}
-        if not is_linear and cls_id != 7 and float(geom.area) < float(min_poly_area_m2):
+        if not is_linear and cls_id != 4 and float(geom.area) < float(min_poly_area_m2):
             dropped_small += 1
             continue
         new_row = row.copy()
@@ -1254,7 +1210,7 @@ def repair_and_filter_label_vector(
     if not kept_rows:
         if dropped_small > 0:
             raise ValueError(
-                f"Đã lọc bỏ toàn bộ {dropped_small} đa giác nhỏ hơn {int(min_poly_area_m2)} m² (Điểm ảnh lai, không thuộc lớp 7)."
+                f"Đã lọc bỏ toàn bộ {dropped_small} đa giác nhỏ hơn {int(min_poly_area_m2)} m² (Điểm ảnh lai, không thuộc lớp 4)."
             )
         return {"repaired_geometries": repaired_count, "dropped_small_polygons": dropped_small}
 
@@ -1287,11 +1243,11 @@ def compute_train_dataset_stats(
         empty = {
             "patches": 0,
             "web_patches": 0,
-            "class_pixels": {f"{cid}:{CLASS_MAPPING[cid]}": 0 for cid in range(1, 8)},
-            "class_pixels_by_id": {str(cid): 0 for cid in range(1, 8)},
-            "class_shares": {str(cid): 0.0 for cid in range(1, 8)},
+            "class_pixels": {f"{cid}:{CLASS_MAPPING[cid]}": 0 for cid in range(1, 5)},
+            "class_pixels_by_id": {str(cid): 0 for cid in range(1, 5)},
+            "class_shares": {str(cid): 0.0 for cid in range(1, 5)},
             "total_labeled_pixels": 0,
-            "rare_classes": list(range(1, 8)),
+            "rare_classes": list(range(1, 5)),
             "imbalanced": True,
             "warnings": ["Chưa có cặp ảnh/mask 256×256 nào trong thư mục huấn luyện."],
             "auto_balancing": "Class Weights + Focal+Tversky + Oversampling lớp hiếm",
@@ -1310,7 +1266,7 @@ def compute_train_dataset_stats(
         with rasterio.open(mp) as src:
             masks_arr.append(src.read(1).astype(np.int64))
 
-    bal = analyze_mask_class_balance(masks_arr, num_classes=8)
+    bal = analyze_mask_class_balance(masks_arr, num_classes=5)
     result = {
         "patches": len(imgs),
         "web_patches": web_patches,
@@ -1341,7 +1297,14 @@ def export_active_learning_overlays(
     top_hotspots: int = 5,
 ) -> Dict[str, Any]:
     """Generate viewport 10m AI classification overlay + Active Learning uncertainty heatmap & hotspots."""
-    from worker.inference import CLASS_PALETTE_RGBA, classify_with_probs, fast_majority_filter, load_model, save_rgba_overlay_png
+    from worker.inference import (
+        CLASS_PALETTE_4_RGBA,
+        CLASS_PALETTE_RGBA,
+        classify_with_probs,
+        fast_majority_filter,
+        load_model,
+        save_rgba_overlay_png,
+    )
 
     with rasterio.open(reference_tiff_path) as src:
         src_crs, r0, r1, c0, c1, vh, vw = _crop_bounds_grid(src, bounds_wgs84, max_dim=420, crop_dim=320)
@@ -1393,7 +1356,8 @@ def export_active_learning_overlays(
     Path(out_pred_png).parent.mkdir(parents=True, exist_ok=True)
     Path(out_uncertainty_png).parent.mkdir(parents=True, exist_ok=True)
 
-    pred_rgba = CLASS_PALETTE_RGBA[np.clip(sub_mask, 0, len(CLASS_PALETTE_RGBA) - 1)]
+    active_palette = CLASS_PALETTE_4_RGBA if int(sub_mask.max()) <= 4 else CLASS_PALETTE_RGBA
+    pred_rgba = active_palette[np.clip(sub_mask, 0, len(active_palette) - 1)]
     bounds_out = save_rgba_overlay_png(pred_rgba, sub_transform, out_pred_png)
 
     unc_rgba = np.zeros((vh, vw, 4), dtype=np.uint8)
@@ -1405,35 +1369,73 @@ def export_active_learning_overlays(
     unc_rgba[hot, 3] = np.clip(115 + unc_norm[hot] * 125.0, 115, 240).astype(np.uint8)
     save_rgba_overlay_png(unc_rgba, sub_transform, out_uncertainty_png)
 
+    from labeling.active_points import suggest_margin_points
     from scipy.ndimage import uniform_filter
 
-    smooth_unc = uniform_filter(uncertainty.astype(np.float32), size=5, mode="nearest")
-    smooth_unc[~sub_valid] = 0.0
-    flat_order = np.argsort(smooth_unc.ravel())[::-1]
-    picked_px: List[Tuple[int, int]] = []
+    margin_map = (
+        margin.astype(np.float32)
+        if "margin" in locals()
+        else np.clip(1.0 - uncertainty.astype(np.float32), 0.0, 1.0)
+    )
+    core_pts = suggest_margin_points(
+        margin_map,
+        sub_valid,
+        sub_transform,
+        pixel_size_m=10.0,
+        min_core_px=4,
+        min_spacing_m=175.0,
+        uncertainty_floor=0.35,
+        max_points=max(1, int(top_hotspots)),
+        top1_map=top1_idx,
+        top2_map=top2_idx,
+    )
     hotspots: List[Dict[str, Any]] = []
-    min_sep_px = 14
-    for flat_idx in flat_order[:400]:
-        score = float(smooth_unc.ravel()[flat_idx])
-        if score < 0.30:
-            break
-        ry, rx = divmod(int(flat_idx), vw)
-        if any(math.hypot(ry - py, rx - px) < min_sep_px for py, px in picked_px):
-            continue
-        picked_px.append((ry, rx))
+    for pt in core_pts:
+        ry = int(round(pt["row"]))
+        rx = int(round(pt["col"]))
+        ry = max(0, min(vh - 1, ry))
+        rx = max(0, min(vw - 1, rx))
         x_utm, y_utm = rasterio.transform.xy(sub_transform, ry, rx)
         lon_arr, lat_arr = warp_transform(src_crs, "EPSG:4326", [float(x_utm)], [float(y_utm)])
         hotspots.append(
             {
                 "lng": round(float(lon_arr[0]), 6),
                 "lat": round(float(lat_arr[0]), 6),
-                "uncertainty_pct": round(score * 100.0, 1),
+                "uncertainty_pct": round(float(pt["uncertainty"]) * 100.0, 1),
                 "top1_id": int(top1_idx[ry, rx]),
                 "top2_id": int(top2_idx[ry, rx]),
+                "cluster_filtered": True,
             }
         )
-        if len(hotspots) >= max(1, int(top_hotspots)):
-            break
+
+    if not hotspots:
+        smooth_unc = uniform_filter(uncertainty.astype(np.float32), size=5, mode="nearest")
+        smooth_unc[~sub_valid] = 0.0
+        flat_order = np.argsort(smooth_unc.ravel())[::-1]
+        picked_px: List[Tuple[int, int]] = []
+        min_sep_px = 18
+        for flat_idx in flat_order[:400]:
+            score = float(smooth_unc.ravel()[flat_idx])
+            if score < 0.30:
+                break
+            ry, rx = divmod(int(flat_idx), vw)
+            if any(math.hypot(ry - py, rx - px) < min_sep_px for py, px in picked_px):
+                continue
+            picked_px.append((ry, rx))
+            x_utm, y_utm = rasterio.transform.xy(sub_transform, ry, rx)
+            lon_arr, lat_arr = warp_transform(src_crs, "EPSG:4326", [float(x_utm)], [float(y_utm)])
+            hotspots.append(
+                {
+                    "lng": round(float(lon_arr[0]), 6),
+                    "lat": round(float(lat_arr[0]), 6),
+                    "uncertainty_pct": round(score * 100.0, 1),
+                    "top1_id": int(top1_idx[ry, rx]),
+                    "top2_id": int(top2_idx[ry, rx]),
+                    "cluster_filtered": False,
+                }
+            )
+            if len(hotspots) >= max(1, int(top_hotspots)):
+                break
 
     low_conf_share = float((hot.sum() / max(1, int(sub_valid.sum()))) * 100.0)
     return {
@@ -1475,15 +1477,28 @@ def compute_pair_transition_hotspots(
         sub_tr = window_transform(t_win, tsrc.transform)
         crs_val = tsrc.crs or rasterio.crs.CRS.from_string(TARGET_CRS)
 
-    valid = (b_arr > 0) & (t_arr > 0)
-    interesting_pairs = [
-        (1, 6, "Rừng tràm → Đất trống/cháy (Cảnh báo mất/cháy)"),
-        (1, 5, "Rừng tràm → Mặt nước (Ngập sâu / Sạt)"),
-        (1, 2, "Rừng tràm → Cỏ / Lúa ma (Suy giảm tán)"),
-        (2, 1, "Cỏ → Rừng tràm (Tái sinh / Phục hồi)"),
-        (6, 1, "Đất trống → Rừng tràm (Trồng mới / Phục hồi)"),
-        (5, 6, "Mặt nước → Đất khô (Khô hạn mùa khô)"),
-    ]
+    valid = (b_arr >= 1) & (b_arr <= 7) & (t_arr >= 1) & (t_arr <= 7)
+    max_cls = max(int(b_arr[valid].max()) if np.any(valid) else 4, int(t_arr[valid].max()) if np.any(valid) else 4)
+    if max_cls <= 4:
+        interesting_pairs = [
+            (1, 4, "Rừng tràm → Đất trống / Đê kênh (Cảnh báo mất/cháy)"),
+            (1, 3, "Rừng tràm → Mặt nước (Ngập sâu / Sạt)"),
+            (1, 2, "Rừng tràm → Cỏ ngập nước (Suy giảm tán)"),
+            (2, 1, "Cỏ ngập nước → Rừng tràm (Tái sinh / Phục hồi)"),
+            (4, 1, "Đất trống → Rừng tràm (Trồng mới / Phục hồi)"),
+            (3, 4, "Mặt nước → Đất trống (Khô hạn mùa khô)"),
+        ]
+        loss_targets = [3, 4]
+    else:
+        interesting_pairs = [
+            (1, 6, "Rừng tràm → Đất trống/cháy (Cảnh báo mất/cháy)"),
+            (1, 5, "Rừng tràm → Mặt nước (Ngập sâu / Sạt)"),
+            (1, 2, "Rừng tràm → Cỏ / Lúa ma (Suy giảm tán)"),
+            (2, 1, "Cỏ → Rừng tràm (Tái sinh / Phục hồi)"),
+            (6, 1, "Đất trống → Rừng tràm (Trồng mới / Phục hồi)"),
+            (5, 6, "Mặt nước → Đất khô (Khô hạn mùa khô)"),
+        ]
+        loss_targets = [5, 6]
     transitions = []
     for f_id, t_id, label_vi in interesting_pairs:
         px = int((valid & (b_arr == f_id) & (t_arr == t_id)).sum())
@@ -1498,7 +1513,7 @@ def compute_pair_transition_hotspots(
             )
     transitions.sort(key=lambda x: x["ha"], reverse=True)
 
-    loss_mask = (valid & (b_arr == 1) & np.isin(t_arr, [5, 6])).astype(np.uint8)
+    loss_mask = (valid & (b_arr == 1) & np.isin(t_arr, loss_targets)).astype(np.uint8)
     lbl_arr, n_comp = ndimage_label(loss_mask, structure=np.ones((3, 3), dtype=np.uint8))
     hotspots = []
     for cid in range(1, n_comp + 1):
@@ -1516,7 +1531,7 @@ def compute_pair_transition_hotspots(
                 "lng": round(float(lon_arr[0]), 6),
                 "lat": round(float(lat_arr[0]), 6),
                 "area_ha": round(px * 100.0 / 10_000.0, 2),
-                "kind": "Cháy/Đất trống" if dom_to == 6 else "Ngập/Mặt nước",
+                "kind": "Cháy/Đất trống" if dom_to in (4, 6) else "Ngập/Mặt nước",
             }
         )
     hotspots.sort(key=lambda x: x["area_ha"], reverse=True)

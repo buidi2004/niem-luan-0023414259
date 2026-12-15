@@ -224,8 +224,8 @@ class TestBackendAPI(unittest.TestCase):
             with patch.object(settings, "DATA_DIR", tmp):
                 meta = get_s2_reference_meta()
                 self.assertEqual(meta["bounds"], [105.4, 10.6, 105.6, 10.8])
-                self.assertEqual(meta["rgb_url"], "/api/labels/reference/rgb")
-                self.assertEqual(meta["false_url"], "/api/labels/reference/false")
+                self.assertEqual(meta["rgb_url"], "/api/labels/reference/rgb?season=dry")
+                self.assertEqual(meta["false_url"], "/api/labels/reference/false?season=dry")
 
                 img_resp = get_s2_reference_image("rgb")
                 self.assertTrue(Path(img_resp.path).name == "ref_s2_2025_rgb.png")
@@ -244,13 +244,9 @@ class TestBackendAPI(unittest.TestCase):
             self.assertEqual(pre["count"], 1)
             mock_pre.assert_called_once()
 
-        class _FakeWandRes:
-            def get(self, timeout=30):
-                return {"status": "Success", "feature": {"type": "Feature", "properties": {"class_id": 5}}, "area_m2": 1200.0, "mean_ndvi": -0.2}
-
-        with patch("app.api.routes.celery_client.send_task", return_value=_FakeWandRes()) as mock_wand:
-            wand = magic_wand_web_label(MagicWandRequest(lng=105.55, lat=10.71, class_id=5, tolerance=16))
-            self.assertEqual(wand["area_m2"], 1200.0)
+        with patch("app.api.routes.run_fast_magic_wand", return_value={"type": "Feature", "properties": {"class_id": 3, "area_m2": 1200.0}, "geometry": {"type": "Polygon", "coordinates": []}}) as mock_wand:
+            wand = magic_wand_web_label(MagicWandRequest(lng=105.55, lat=10.71, class_id=3, tolerance=16))
+            self.assertEqual(wand["properties"]["area_m2"], 1200.0)
             mock_wand.assert_called_once()
 
     def test_train_kill_switch_and_websocket_route(self):
@@ -342,12 +338,12 @@ class TestBackendAPI(unittest.TestCase):
             "features": [
                 {
                     "type": "Feature",
-                    "properties": {"class_id": 5, "buffer_m": 5.0},
+                    "properties": {"class_id": 3, "buffer_m": 5.0},
                     "geometry": {"type": "LineString", "coordinates": [[105.52, 10.70], [105.53, 10.71]]},
                 },
                 {
                     "type": "Feature",
-                    "properties": {"class_id": 7},
+                    "properties": {"class_id": 4},
                     "geometry": {"type": "LineString", "coordinates": [[105.54, 10.70], [105.55, 10.71]]},
                 },
             ],
@@ -411,7 +407,7 @@ class TestBackendAPI(unittest.TestCase):
                 },
                 {
                     "type": "Feature",
-                    "properties": {"class_id": 7},
+                    "properties": {"class_id": 4},
                     "geometry": {
                         "type": "Polygon",
                         "coordinates": [[
@@ -429,7 +425,7 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(stats["repaired_geometries"], 1)
         self.assertEqual(stats["dropped_small_polygons"], 1)
         self.assertEqual(len(cleaned["features"]), 2)
-        self.assertEqual([f["properties"]["class_id"] for f in cleaned["features"]], [1, 7])
+        self.assertEqual([f["properties"]["class_id"] for f in cleaned["features"]], [1, 4])
 
         with tempfile.TemporaryDirectory() as tmp:
             proc_dir = Path(tmp) / "processed"
@@ -720,9 +716,9 @@ class TestBackendAPI(unittest.TestCase):
 
         out_feats = res["geojson"]["features"]
         g1 = shp_shape(next(f["geometry"] for f in out_feats if f["properties"]["class_id"] == 1))
-        g5 = shp_shape(next(f["geometry"] for f in out_feats if f["properties"]["class_id"] == 5))
+        g3 = shp_shape(next(f["geometry"] for f in out_feats if f["properties"]["class_id"] == 3))
         self.assertFalse(g1.has_z)
-        self.assertLess(g1.intersection(g5).area, 1e-11)
+        self.assertLess(g1.intersection(g3).area, 1e-11)
 
     def test_seasonal_imagery_validation_v2_cache_and_sensor_mode(self):
         with self.assertRaises(ValidationError):
@@ -750,12 +746,12 @@ class TestBackendAPI(unittest.TestCase):
             (img_dir / f"{k_v1}_false.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (img_dir / f"{k_v1}.json").write_text('{"key": "2016-01-01_2016-03-31", "render_ver": 1}', encoding="utf-8")
 
-            # v2 crisp cache (including _s1 suffix) must be returned immediately
+            # crisp cache (including _s1 suffix) must be returned immediately
             k_v2 = "2024-08-01_2024-11-30_s1"
             (img_dir / f"{k_v2}_rgb.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (img_dir / f"{k_v2}_false.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (img_dir / f"{k_v2}.json").write_text(
-                '{"key": "2024-08-01_2024-11-30_s1", "sensor": "Sentinel-1 SAR", "render_ver": 2}',
+                '{"key": "2024-08-01_2024-11-30_s1", "sensor": "Sentinel-1 SAR", "render_ver": 8}',
                 encoding="utf-8",
             )
 
@@ -775,7 +771,7 @@ class TestBackendAPI(unittest.TestCase):
                 )
                 self.assertEqual(ready["state"], "ready")
                 self.assertEqual(ready["key"], k_v2)
-                self.assertIn(f"/api/imagery/{k_v2}/rgb.png?v=2_", ready["rgb_url"])
+                self.assertIn(f"/api/imagery/{k_v2}/rgb.png?v=8_", ready["rgb_url"])
                 mock_send.assert_called_once()
 
                 idx = list_cached_imagery()
@@ -788,6 +784,34 @@ class TestBackendAPI(unittest.TestCase):
                     get_imagery_png("../etc/passwd", "rgb")
                 with self.assertRaises(HTTPException):
                     get_imagery_png(k_v2, "ndvi")
+
+    def test_split_test_lock_rejects_non_gps_writes(self):
+        from app.api.routes import _sanitize_web_label_collection
+
+        fc = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"class_id": 1, "split": "test", "label_source": "pseudo"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [105.55, 10.71],
+                                [105.555, 10.71],
+                                [105.555, 10.715],
+                                [105.55, 10.715],
+                                [105.55, 10.71],
+                            ]
+                        ],
+                    },
+                }
+            ],
+        }
+        with self.assertRaises(HTTPException) as ctx:
+            _sanitize_web_label_collection(fc)
+        self.assertEqual(ctx.exception.status_code, 403)
 
 
 if __name__ == "__main__":

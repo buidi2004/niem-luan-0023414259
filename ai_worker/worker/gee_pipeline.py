@@ -26,8 +26,8 @@ def retry_with_backoff(fn: Callable[[], T], max_retries: int = 4, base_delay: fl
     for attempt in range(max_retries):
         try:
             return fn()
-        except Exception:
-            if attempt == max_retries - 1:
+        except Exception as exc:
+            if "memory limit" in str(exc).lower() or attempt == max_retries - 1:
                 raise
             time.sleep(base_delay * (2**attempt))
     raise RuntimeError("Unreachable retry state")
@@ -95,8 +95,22 @@ def get_sentinel2_composite(
             "Please widen the date range."
         )
 
-    dataset = s2.map(mask_s2_clouds_scl).map(add_spectral_indices)
-    composite = dataset.median().select(selected_bands)
+    # Pre-filter cloudy scenes and cap scene count so multi-year ranges never exceed GEE memory
+    if count > 20:
+        clean_s2 = s2.filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 50))
+        clean_count = retry_with_backoff(lambda: clean_s2.size().getInfo())
+        if clean_count > 0:
+            s2 = clean_s2
+            count = clean_count
+    if count > 40:
+        s2 = s2.sort("CLOUDY_PIXEL_PERCENTAGE").limit(40)
+
+    raw_needed = sorted(
+        set(["B2", "B3", "B4", "B8", "B11", "SCL"])
+        | {b for b in selected_bands if b not in ("NDVI", "MNDWI", "NDMI")}
+    )
+    dataset = s2.select(raw_needed).map(mask_s2_clouds_scl)
+    composite = add_spectral_indices(dataset.median()).select(selected_bands)
     return composite.clip(geometry) if clip else composite
 
 
@@ -126,6 +140,8 @@ def get_sentinel1_composite(
             f"No Sentinel-1 GRD scenes found between {start_date} and {end_date}. "
             "Please widen the date range."
         )
+    if count > 40:
+        s1 = s1.sort("system:time_start", False).limit(40)
 
     def _focal_median(image: ee.Image) -> ee.Image:
         return image.focal_median(radius=1.5, kernelType="square", units="pixels").copyProperties(
@@ -197,6 +213,42 @@ def rasterize_aoi_mask(
     return mask > 0
 
 
+def apply_aoi_mask(mask: np.ndarray, inside_aoi: np.ndarray, ignore_value: int = 255) -> np.ndarray:
+    """Return a copy of the classification mask with pixels outside the AOI set to ignore (255).
+
+    The in-memory mask/valid arrays used for grid density and area statistics must stay
+    untouched (outside = 0 there); only persisted rasters/labels get the 255 ignore value.
+    """
+    if mask.shape != inside_aoi.shape:
+        raise ValueError(f"apply_aoi_mask: mask shape {mask.shape} != AOI shape {inside_aoi.shape}")
+    out = np.asarray(mask, dtype=np.uint8).copy()
+    out[~np.asarray(inside_aoi, dtype=bool)] = np.uint8(ignore_value)
+    return out
+
+
+def refined_lee_speckle_filter(linear_arr: np.ndarray, window_size: int = 5) -> np.ndarray:
+    """Apply local Lee speckle filter on linear-scale Sentinel-1 backscatter before dB conversion."""
+    from scipy.ndimage import uniform_filter
+
+    arr = np.maximum(np.asarray(linear_arr, dtype=np.float32), 1e-6)
+    mean_local = uniform_filter(arr, size=window_size, mode="nearest")
+    sq_mean = uniform_filter(arr ** 2, size=window_size, mode="nearest")
+    var_local = np.maximum(0.0, sq_mean - mean_local ** 2)
+    noise_var = np.maximum(float(np.median(var_local)), 1e-8)
+    weight = var_local / np.maximum(var_local + noise_var, 1e-8)
+    filtered = mean_local + weight * (arr - mean_local)
+    return np.maximum(filtered, 1e-6).astype(np.float32)
+
+
+def get_three_season_windows(year: int = 2025) -> dict:
+    """Return 3 Tram Chim phenology windows: peak dry (Feb-Apr), transition (Jun-Jul), peak flood (Sep-Nov)."""
+    return {
+        "dry": (f"{year}-02-01", f"{year}-04-30"),
+        "transition": (f"{year}-06-01", f"{year}-07-31"),
+        "flood": (f"{year}-09-01", f"{year}-11-30"),
+    }
+
+
 def download_composite_array(
     composite: ee.Image,
     minx: float,
@@ -212,30 +264,57 @@ def download_composite_array(
     img = composite.select(selected_bands).unmask(nodata_fill, sameFootprint=False).toFloat()
     out = np.zeros((len(selected_bands), height, width), dtype=np.float32)
 
+    def _download_tile(x: int, y: int, w: int, h: int) -> np.ndarray:
+        request = {
+            "expression": img,
+            "fileFormat": "NUMPY_NDARRAY",
+            "grid": {
+                "dimensions": {"width": w, "height": h},
+                "affineTransform": {
+                    "scaleX": TARGET_SCALE,
+                    "shearX": 0,
+                    "translateX": minx + x * TARGET_SCALE,
+                    "shearY": 0,
+                    "scaleY": -TARGET_SCALE,
+                    "translateY": maxy - y * TARGET_SCALE,
+                },
+                "crsCode": TARGET_CRS,
+            },
+        }
+        try:
+            arr = retry_with_backoff(lambda req=request: ee.data.computePixels(req))
+            tile_data = np.stack([arr[b] for b in selected_bands], axis=0).astype(np.float32)
+            return np.where(np.isfinite(tile_data), tile_data, nodata_fill)
+        except Exception as exc:
+            if "memory limit" not in str(exc).lower() or max(w, h) <= 128:
+                raise
+            # Split tile to stay under GEE per-request memory limit
+            if w >= h:
+                w1 = w // 2
+                left = _download_tile(x, y, w1, h)
+                right = _download_tile(x + w1, y, w - w1, h)
+                return np.concatenate([left, right], axis=2)
+            h1 = h // 2
+            top = _download_tile(x, y, w, h1)
+            bot = _download_tile(x, y + h1, w, h - h1)
+            return np.concatenate([top, bot], axis=1)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    tasks = []
     for y in range(0, height, tile):
         h = min(tile, height - y)
         for x in range(0, width, tile):
             w = min(tile, width - x)
-            request = {
-                "expression": img,
-                "fileFormat": "NUMPY_NDARRAY",
-                "grid": {
-                    "dimensions": {"width": w, "height": h},
-                    "affineTransform": {
-                        "scaleX": TARGET_SCALE,
-                        "shearX": 0,
-                        "translateX": minx + x * TARGET_SCALE,
-                        "shearY": 0,
-                        "scaleY": -TARGET_SCALE,
-                        "translateY": maxy - y * TARGET_SCALE,
-                    },
-                    "crsCode": TARGET_CRS,
-                },
-            }
-            arr = retry_with_backoff(lambda req=request: ee.data.computePixels(req))
-            tile_data = np.stack([arr[b] for b in selected_bands], axis=0).astype(np.float32)
-            tile_data = np.where(np.isfinite(tile_data), tile_data, nodata_fill)
-            out[:, y : y + h, x : x + w] = tile_data
+            tasks.append((x, y, w, h))
+
+    if len(tasks) <= 1:
+        for x, y, w, h in tasks:
+            out[:, y : y + h, x : x + w] = _download_tile(x, y, w, h)
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+            for (x, y, w, h), tile_arr in zip(tasks, pool.map(lambda args: _download_tile(*args), tasks)):
+                out[:, y : y + h, x : x + w] = tile_arr
 
     return out
 

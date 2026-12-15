@@ -1,8 +1,10 @@
-export const IMAGERY_YEARS = Array.from({ length: 11 }, (_, i) => 2026 - i);
+const LAST_YEAR = Math.max(2026, new Date().getFullYear());
+export const IMAGERY_YEARS = Array.from({ length: LAST_YEAR - 2023 + 1 }, (_, i) => LAST_YEAR - i);
 
 export const PERIOD_OPTIONS = [
   { id: "all", label: "Cả năm" },
   { id: "dry", label: "Mùa khô (T1–T3)" },
+  { id: "transition", label: "Chuyển mùa (T4–T6)" },
   { id: "flood", label: "Mùa lũ (T8–T11)" },
   { id: "q1", label: "Quý 1 (T1–T3)" },
   { id: "q2", label: "Quý 2 (T4–T6)" },
@@ -19,8 +21,8 @@ export function buildPeriodRange(year, periodId) {
   let m0 = 1;
   let m1 = 12;
   if (periodId === "dry" || periodId === "q1") [m0, m1] = [1, 3];
+  else if (periodId === "transition" || periodId === "q2") [m0, m1] = [4, 6];
   else if (periodId === "flood") [m0, m1] = [8, 11];
-  else if (periodId === "q2") [m0, m1] = [4, 6];
   else if (periodId === "q3") [m0, m1] = [7, 9];
   else if (periodId === "q4") [m0, m1] = [10, 12];
   else if (periodId !== "all") m0 = m1 = Number(periodId);

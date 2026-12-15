@@ -44,7 +44,7 @@ class TestTrainingPipeline(unittest.TestCase):
             img_path = tmp_dir / "img.tif"
             msk_path = tmp_dir / "msk.tif"
 
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             img = np.zeros((6, 256, 256), dtype=np.float32)
             img[:5, :, :] = 12500.0  # 1.25 after / 10000 normalization (> 1.0)
             img[5, :, :] = -0.45  # Negative water NDVI
@@ -86,7 +86,7 @@ class TestTrainingPipeline(unittest.TestCase):
             msk_path = tmp_dir / "mask.tif"
             out_weights = tmp_dir / "weights.pt"
 
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             rng = np.random.default_rng(7)
             img = rng.uniform(500.0, 4000.0, size=(6, 512, 512)).astype(np.float32)
             img[5] = rng.uniform(-0.6, 0.8, size=(512, 512)).astype(np.float32)
@@ -163,7 +163,7 @@ class TestTrainingPipeline(unittest.TestCase):
             self.assertIn("ValueMap", qml_path.read_text(encoding="utf-8"))
             self.assertIn('redBand="4"', fc_qml.read_text(encoding="utf-8"))
 
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             img_a = tmp_dir / "scene_dry.tif"
             img_b = tmp_dir / "scene_flood.tif"
             msk = tmp_dir / "msk.tif"
@@ -224,7 +224,7 @@ class TestTrainingPipeline(unittest.TestCase):
             tmp_dir = Path(tmp)
             ref_img = tmp_dir / "s2_ref.tif"
             ov_dir = tmp_dir / "overlays"
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
 
             rng = np.random.default_rng(11)
             arr = rng.uniform(400.0, 3200.0, size=(7, 64, 64)).astype(np.float32)
@@ -278,7 +278,7 @@ class TestTrainingPipeline(unittest.TestCase):
             msk_path = tmp_dir / "mask.tif"
             out_weights = tmp_dir / "best.pt"
             out_onnx = tmp_dir / "best.onnx"
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             rng = np.random.default_rng(19)
             img = rng.uniform(400.0, 3500.0, size=(6, 256, 256)).astype(np.float32)
             img[5] = rng.uniform(-0.4, 0.75, size=(256, 256)).astype(np.float32)
@@ -309,8 +309,8 @@ class TestTrainingPipeline(unittest.TestCase):
                 on_epoch_end=lambda ep, tot, st: calls.__setitem__("n", ep),
                 should_stop=lambda: calls["n"] >= 1,
             )
-            self.assertIn("Focal", summary["loss"])
-            self.assertIn("Tversky", summary["loss"])
+            self.assertIn("WeightedCE", summary["loss"])
+            self.assertIn("Dice", summary["loss"])
             self.assertTrue(summary["stopped_early"])
             self.assertEqual(summary["completed_epochs"], 1)
             self.assertTrue(out_weights.is_file())
@@ -351,7 +351,7 @@ class TestTrainingPipeline(unittest.TestCase):
             msk_path = tmp_dir / "mask_es.tif"
             out_weights = tmp_dir / "best_es.pt"
             out_onnx = tmp_dir / "best_es.onnx"
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             img_es = rng.uniform(400.0, 3200.0, size=(6, 256, 256)).astype(np.float32)
             img_es[5] = np.clip((img_es[3] - img_es[2]) / (img_es[3] + img_es[2] + 1e-6), -1.0, 1.0)
             with rasterio.open(
@@ -414,7 +414,7 @@ class TestTrainingPipeline(unittest.TestCase):
             img_path = tmp_dir / "scene_pci.tif"
             msk_path = tmp_dir / "mask_pci.tif"
             out_weights = tmp_dir / "pci.pt"
-            transform = Affine(10, 0, 560000, 0, -10, 1185000)
+            transform = Affine(10, 0, 553500, 0, -10, 1184500)
             rng = np.random.default_rng(19)
             img = rng.uniform(500.0, 3400.0, size=(6, 256, 256)).astype(np.float32)
             img[5] = rng.uniform(-0.5, 0.7, size=(256, 256)).astype(np.float32)

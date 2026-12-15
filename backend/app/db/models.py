@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 
 from geoalchemy2 import Geometry
-from sqlalchemy import Column, Date, DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import relationship
 
@@ -15,7 +15,8 @@ class AOIQuery(Base):
     __tablename__ = "aoi_queries"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    geom = Column(Geometry(geometry_type="POLYGON", srid=4326), nullable=False)
+    # GEOMETRY (not POLYGON): the real Tram Chim boundary is a MultiPolygon.
+    geom = Column(Geometry(geometry_type="GEOMETRY", srid=4326), nullable=False)
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -40,3 +41,34 @@ class Task(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
     aoi_query = relationship("AOIQuery", back_populates="tasks")
+
+
+class TrainingLabel(Base):
+    """Stores labeled polygons/points with split lock ('train'/'val'/'test') and provenance."""
+
+    __tablename__ = "training_labels"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    geom = Column(Geometry(geometry_type="GEOMETRY", srid=4326), nullable=False)
+    class_id = Column(Integer, nullable=False, index=True)
+    split = Column(String(16), default="train", nullable=False, index=True)
+    label_source = Column(String(32), default="manual", nullable=False, index=True)
+    block_id = Column(String(64), nullable=True, index=True)
+    confidence = Column(Float, default=1.0, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ModelVersion(Base):
+    """Tracks versioned AI model checkpoints, data hashes, configs, and promotion status."""
+
+    __tablename__ = "model_versions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    version_tag = Column(String(64), unique=True, nullable=False, index=True)
+    encoder_name = Column(String(64), nullable=False)
+    data_hash = Column(String(64), nullable=False)
+    config = Column(JSONB, nullable=True)
+    metrics = Column(JSONB, nullable=True)
+    is_active = Column(Boolean, default=False, nullable=False)
+    weights_path = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

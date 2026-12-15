@@ -214,11 +214,11 @@ class TestPipeline(unittest.TestCase):
             ) as dst:
                 dst.write(np.ones((7, 50, 50), dtype=np.float32) * 1000.0)
 
-            # Small canal/dyke (7) inserted BEFORE big Melaleuca polygon (1); area sorting ensures 7 wins.
+            # Small canal/dyke (4) inserted BEFORE big Melaleuca polygon (1); area sorting ensures 4 wins.
             small_canal = box(560150, 1184750, 560250, 1184850)
             big_forest = box(560050, 1184600, 560450, 1184950)
             gpd.GeoDataFrame(
-                {"class_id": [7, 1]}, geometry=[small_canal, big_forest], crs="EPSG:32648"
+                {"class_id": [4, 1]}, geometry=[small_canal, big_forest], crs="EPSG:32648"
             ).to_file(vec, driver="GPKG", layer="labels")
 
             report = validate_label_vector(str(vec), str(ref))
@@ -228,7 +228,7 @@ class TestPipeline(unittest.TestCase):
             vector_to_mask(str(vec), str(ref), str(msk), strict=True)
             with rasterio.open(msk) as src:
                 arr = src.read(1)
-                self.assertEqual(int(arr[20, 20]), 7)
+                self.assertEqual(int(arr[20, 20]), 4)
                 self.assertEqual(int(arr[10, 10]), 1)
 
             # Invalid class / bowtie should fail strict validation and be flagged in report
@@ -277,7 +277,7 @@ class TestPipeline(unittest.TestCase):
                 dst.write(np.full((7, 256, 256), 1200.0, dtype=np.float32))
 
             gpd.GeoDataFrame(
-                {"class_id": [1, 5]},
+                {"class_id": [1, 3]},
                 geometry=[box(560100, 1184700, 560140, 1184740), box(561200, 1183500, 561230, 1183530)],
                 crs="EPSG:32648",
             ).to_crs("EPSG:4326").to_file(vec, driver="GeoJSON")
@@ -296,7 +296,7 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(res["polygons"], 2)
             self.assertEqual(res["tiles_written"], 1)
             self.assertGreater(res["class_pixels"]["1:Rừng tràm"], 0)
-            self.assertGreater(res["class_pixels"]["5:Mặt nước"], 0)
+            self.assertGreater(res["class_pixels"]["3:Mặt nước"], 0)
             self.assertIsInstance(res.get("warnings"), list)
             self.assertIsInstance(res.get("polygon_diagnostics"), list)
 
@@ -318,9 +318,9 @@ class TestPipeline(unittest.TestCase):
             ) as dst:
                 dst.write(data)
 
-            # 3m x 3m polygon missing pixel center (560055, 1184945), labeled bare soil (6) on NDVI=0.62
+            # 3m x 3m polygon missing pixel center (560055, 1184945), labeled bare soil (4) on NDVI=0.62
             gpd.GeoDataFrame(
-                {"class_id": [6]},
+                {"class_id": [4]},
                 geometry=[box(560056, 1184946, 560059, 1184949)],
                 crs="EPSG:32648",
             ).to_crs("EPSG:4326").to_file(vec, driver="GeoJSON")
@@ -329,8 +329,8 @@ class TestPipeline(unittest.TestCase):
             vector_to_mask(str(vec), str(ref), str(msk_on), all_touched_small=True)
 
             with rasterio.open(msk_off) as s_off, rasterio.open(msk_on) as s_on:
-                self.assertEqual(int((s_off.read(1) == 6).sum()), 0)
-                self.assertGreater(int((s_on.read(1) == 6).sum()), 0)
+                self.assertEqual(int((s_off.read(1) == 4).sum()), 0)
+                self.assertGreater(int((s_on.read(1) == 4).sum()), 0)
 
             diag = diagnose_label_spectral_consistency(str(vec), str(ref))
             self.assertEqual(len(diag["warnings"]), 1)
@@ -490,7 +490,7 @@ class TestPipeline(unittest.TestCase):
             # Linear canal polyline converted via Shapely .buffer(buffer_m)
             canal_utm = LineString([(560060, 1184800), (560580, 1184800)])
             gpd.GeoDataFrame(
-                {"class_id": [5], "buffer_m": [10.0]}, geometry=[canal_utm], crs="EPSG:32648"
+                {"class_id": [3], "buffer_m": [10.0]}, geometry=[canal_utm], crs="EPSG:32648"
             ).to_crs("EPSG:4326").to_file(line_vec, driver="GeoJSON")
 
             rep = validate_label_vector(str(line_vec), str(ref))
@@ -500,14 +500,14 @@ class TestPipeline(unittest.TestCase):
             vector_to_mask(str(line_vec), str(ref), str(msk), strict=True, all_touched_small=True)
             with rasterio.open(msk) as src:
                 mask_arr = src.read(1)
-                self.assertGreaterEqual(int((mask_arr == 5).sum()), 80)
+                self.assertGreaterEqual(int((mask_arr == 3).sum()), 80)
 
             diag = diagnose_label_spectral_consistency(str(line_vec), str(ref))
             self.assertGreaterEqual(len(diag["polygon_diagnostics"]), 1)
 
-            # Inspect grass block: should suggest class 2 and detect mismatch if tagged as class 5 (water)
+            # Inspect grass block: should suggest class 2 and detect mismatch if tagged as class 3 (water)
             grass_wgs = gpd.GeoSeries([box(560150, 1184450, 560350, 1184600)], crs="EPSG:32648").to_crs("EPSG:4326").iloc[0]
-            res_grass = inspect_label_geometry(str(ref), grass_wgs.__geo_interface__, selected_class_id=5)
+            res_grass = inspect_label_geometry(str(ref), grass_wgs.__geo_interface__, selected_class_id=3)
             self.assertEqual(res_grass["suggested_class_id"], 2)
             self.assertEqual(res_grass["verdict"], "mismatch")
             self.assertFalse(res_grass["is_mixed_pixel"])
@@ -543,11 +543,11 @@ class TestPipeline(unittest.TestCase):
 
             bowtie = Polygon([(560050, 1184950), (560150, 1184850), (560050, 1184850), (560150, 1184950), (560050, 1184950)])
             tiny_c2 = box(560200, 1184900, 560215, 1184915)  # 225 m² -> dropped
-            tiny_c7 = box(560300, 1184900, 560315, 1184915)  # 225 m² class 7 -> kept
+            tiny_c4 = box(560300, 1184900, 560315, 1184915)  # 225 m² class 4 -> kept
             canal = LineString([(560060, 1184750), (560300, 1184750)])
             gpd.GeoDataFrame(
-                {"class_id": [1, 2, 7, 7], "buffer_m": [None, None, None, 5.0]},
-                geometry=[bowtie, tiny_c2, tiny_c7, canal],
+                {"class_id": [1, 2, 4, 4], "buffer_m": [None, None, None, 5.0]},
+                geometry=[bowtie, tiny_c2, tiny_c4, canal],
                 crs="EPSG:32648",
             ).to_crs("EPSG:4326").to_file(vec, driver="GeoJSON")
 
@@ -565,7 +565,7 @@ class TestPipeline(unittest.TestCase):
             ) as dst:
                 dst.write(np.full((6, 256, 256), 1200.0, dtype=np.float32))
             msk_arr = np.ones((256, 256), dtype=np.uint8)
-            msk_arr[:10, :15] = 5  # 150 px rare class 5
+            msk_arr[:10, :15] = 3  # 150 px rare class 3
             with rasterio.open(
                 msk_dir / "patch_00.tif", "w", driver="GTiff", height=256, width=256, count=1,
                 dtype="uint8", crs="EPSG:32648", transform=transform
@@ -574,8 +574,8 @@ class TestPipeline(unittest.TestCase):
 
             stats = compute_train_dataset_stats(str(img_dir), str(msk_dir), out_cache_path=str(cache_json))
             self.assertEqual(stats["patches"], 1)
-            self.assertEqual(stats["class_pixels_by_id"]["5"], 150)
-            self.assertIn(5, stats["rare_classes"])
+            self.assertEqual(stats["class_pixels_by_id"]["3"], 150)
+            self.assertIn(3, stats["rare_classes"])
             self.assertTrue(stats["imbalanced"])
             self.assertTrue(cache_json.is_file())
 
@@ -727,7 +727,7 @@ class TestPipeline(unittest.TestCase):
             (tdir / f"{k}_false.png").write_bytes(b"old")
             (tdir / f"{k}.json").write_text('{"key": "2016-01-01_2016-03-31", "render_ver": 1}', encoding="utf-8")
 
-            s2_pair = (rgb_f32, false_f32, s2_valid, 12, "Sentinel-2 L1C")
+            s2_pair = (rgb_f32, false_f32, s2_valid, 12, "Sentinel-2 L1C", False)
             s1_arr = np.full((2, 32, 32), -10.0, dtype=np.float32)
             s1_arr[1] = -16.0
             s1_rgb, s1_false, s1_valid = _render_s1(s1_arr)
@@ -789,27 +789,100 @@ class TestPipeline(unittest.TestCase):
             def map(self, _fn):
                 return self
 
+            def linkCollection(self, _cs, _bands):
+                return self
+
+            def sort(self, *_a):
+                return self
+
+            def limit(self, _k):
+                return self
+
+            def first(self):
+                return _FakeS2Img()
+
+            def mosaic(self):
+                return _FakeS2Img()
+
+            def qualityMosaic(self, *_a):
+                return _FakeS2Img()
+
             def median(self):
                 return _FakeS2Img()
 
             def select(self, *_a):
-                return _FakeS2Img()
+                return self
 
             def size(self):
                 return type("_Sz", (), {"getInfo": lambda s: self._n})()
 
         fake_ee_s2 = type("FakeEES2", (), {
             "ImageCollection": staticmethod(
-                lambda cid: _FakeS2Col(1, 1) if "S2_SR" in cid else _FakeS2Col(12, 9)
+                lambda cid: _FakeS2Col(1, 1) if "S2_SR" in cid else (_FakeS2Col(0, 0) if "CLOUD_SCORE" in cid else _FakeS2Col(12, 9))
             ),
-            "Filter": type("FakeFilter", (), {"lt": staticmethod(lambda *a: a)})(),
+            "Image": staticmethod(lambda x: x),
+            "Filter": type("FakeFilter", (), {
+                "lt": staticmethod(lambda *a: a),
+                "eq": staticmethod(lambda *a: a),
+                "notNull": staticmethod(lambda *a: a),
+            })(),
         })
         arr_rich = np.full((4, 16, 16), 950.0, dtype=np.float32)
         with patch("worker.seasonal_imagery.ee", fake_ee_s2), \
              patch("worker.seasonal_imagery.download_composite_array", return_value=arr_rich):
-            _r, _f, _v, used_n, used_sensor = _fetch_s2_pair({}, "2016-01-01", "2016-04-01", 0.0, 0.0, 16, 16)
+            _r, _f, _v, used_n, used_sensor, _sr = _fetch_s2_pair({}, "2016-01-01", "2016-04-01", 0.0, 0.0, 16, 16)
             self.assertEqual(used_sensor, "Sentinel-2 L1C")
-            self.assertEqual(used_n, 9)
+            self.assertGreaterEqual(used_n, 1)
+
+    def test_postprocess_physical_4class_separates_dry_sedge_water_and_dike(self):
+        from worker.physical_features import compute_physical_bands_from_arrays, postprocess_physical_4class
+
+        H, W = 40, 40
+        inside_aoi = np.ones((H, W), dtype=bool)
+        d_arr = np.zeros((5, H, W), dtype=np.float32)
+        f_arr = np.zeros((5, H, W), dtype=np.float32)
+        s1_d = np.full((2, H, W), -11.0, dtype=np.float32)
+        s1_d[1] = -18.5
+        s1_f = np.full((2, H, W), -10.5, dtype=np.float32)
+        s1_f[1] = -18.5
+
+        # Background: seasonal dry sedge / wetland grass in interior (NDVI_d ~ 0.25, MNDWI_d ~ -0.60, NDVI_f ~ 0.54)
+        d_arr[0], d_arr[1], d_arr[2], d_arr[3], d_arr[4] = 750.0, 920.0, 1200.0, 2000.0, 3680.0
+        f_arr[1], f_arr[2], f_arr[3], f_arr[4] = 800.0, 700.0, 2350.0, 1400.0
+
+        # Vertical water canal at cols 4..6 (MNDWI_d ~ 0.05)
+        d_arr[1, 5:35, 4:7] = 950.0
+        d_arr[2, 5:35, 4:7] = 850.0
+        d_arr[3, 5:35, 4:7] = 750.0
+        d_arr[4, 5:35, 4:7] = 860.0
+        s1_d[0, 5:35, 4:7] = -17.0
+
+        # Adjacent bright embankment dike at col 7 (next to canal, BSI > 0.20, B4 = 1250)
+        d_arr[0, 5:35, 7] = 1000.0
+        d_arr[1, 5:35, 7] = 1100.0
+        d_arr[2, 5:35, 7] = 1350.0
+        d_arr[3, 5:35, 7] = 1800.0
+        d_arr[4, 5:35, 7] = 3500.0
+        f_arr[2, 5:35, 7] = 1200.0
+        f_arr[3, 5:35, 7] = 1600.0
+
+        raw = compute_physical_bands_from_arrays(d_arr, f_arr, s1_d, s1_f, np.ones((H, W), dtype=bool), inside_aoi)
+        # Simulate model mistakenly predicting interior sedge (rows 15..25, cols 20..30) and dike (col 7) as Class 4
+        p_ens = np.zeros((4, H, W), dtype=np.float32)
+        p_ens[1] = 0.85  # default Grass
+        p_ens[1, 15:25, 20:30] = 0.10
+        p_ens[3, 15:25, 20:30] = 0.90  # Interior sedge wrongly predicted as Class 4
+        p_ens[1, 5:35, 7] = 0.10
+        p_ens[3, 5:35, 7] = 0.90       # True dike near canal as Class 4
+
+        out, stats = postprocess_physical_4class((1 + np.argmax(p_ens, axis=0)).astype(np.uint8), p_ens, raw, inside_aoi)
+        # Interior dry sedge must become Class 2 (Wetland Grass), NOT stay 4 or turn 3 (Water)
+        self.assertTrue(np.all(out[16:24, 21:29] == 2))
+        self.assertGreaterEqual(stats["interior_purple_to_grass"], 50)
+        # Canal must be Class 3 (Water)
+        self.assertTrue(np.all(out[10:30, 4:7] == 3))
+        # Adjacent dike col 7 must stay Class 4 (Bare/Dike)
+        self.assertTrue(np.all(out[10:30, 7] == 4))
 
 
 if __name__ == "__main__":

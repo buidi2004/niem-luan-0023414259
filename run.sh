@@ -66,8 +66,13 @@ cmd_up() {
   else
     warn "Không thấy nvidia-smi trên host — Worker sẽ chạy CPU nếu thiếu NVIDIA Container Toolkit."
   fi
-  info "Khởi động & build 5 container (PostGIS, Redis, FastAPI, Celery AI Worker, Frontend)..."
-  docker compose up -d --build --remove-orphans
+  if [ "${1:-}" = "--build" ]; then
+    info "Build & khởi động 5 container (PostGIS, Redis, FastAPI, Celery AI Worker, Frontend)..."
+    docker compose up -d --build --remove-orphans
+  else
+    info "Khởi động nhanh 5 container (PostGIS, Redis, FastAPI, Celery AI Worker, Frontend)..."
+    docker compose up -d --remove-orphans
+  fi
   wait_for_api 35 || true
   echo ""
   echo -e "${BOLD}Truy cập ngay:${NC}"
@@ -85,8 +90,13 @@ cmd_down() {
 cmd_restart() {
   local svc="${1:-}"
   if [ -n "$svc" ]; then
-    info "Khởi động lại service: ${svc}..."
-    docker compose up -d --build "$svc"
+    if [ "${2:-}" = "--build" ]; then
+      info "Build & khởi động lại service: ${svc}..."
+      docker compose up -d --build "$svc"
+    else
+      info "Khởi động lại nhanh service: ${svc} (thêm --build nếu đổi Dockerfile/requirements)..."
+      docker compose restart "$svc"
+    fi
   else
     info "Khởi động lại toàn bộ stack..."
     docker compose restart

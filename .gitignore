@@ -23,6 +23,12 @@ frontend/dist/
 *.onnx
 *.json.key
 gee-key.json
-data/
+data/*
+!data/tram_chim_aoi.geojson
+!frontend/src/data/
+!frontend/src/data/tram_chim_aoi.json
 outputs/
 logs/
+secrets/
+*.backup
+opencode.json

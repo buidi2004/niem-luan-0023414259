@@ -1,6 +1,9 @@
-# NLCNPM23CS-28 — Phân tích lớp phủ và mật độ rừng tràm tại VQG Tràm Chim
+# NLCNPM23CS-28 — Xây dựng công cụ phân vùng và đánh giá mật độ cây rừng và cỏ ngập nước của rừng Tràm Chim qua ảnh vệ tinh dựa trên máy học
 
-Hệ thống WebGIS + AI (Decoupled Architecture) sử dụng Google Earth Engine (Sentinel-2 L2A), PyTorch / `segmentation_models_pytorch`, FastAPI, Celery + Redis, và PostgreSQL + PostGIS.
+Hệ thống WebGIS + AI (Decoupled Architecture) sử dụng Google Earth Engine (`Sentinel-2 L2A` + `Sentinel-1 SAR`), Ensemble (`Random Forest` + `LightGBM`) & `ResNet34-UNet` (`ONNX CUDA`), FastAPI + WebSocket, Celery + Redis, và PostgreSQL + PostGIS (lưới mật độ chuẩn `50×50 m` giai đoạn `2023–2026`).
+
+- **Báo cáo Niên luận Word (.docx — Mẫu ĐH Đồng Tháp):** [BAO_CAO_NIEN_LUAN_NLCNPM23CS-28.docx](BAO_CAO_NIEN_LUAN_NLCNPM23CS-28.docx)
+- **Báo cáo Thực nghiệm hệ thống:** [BAO_CAO_THUC_NGHIEM.md](BAO_CAO_THUC_NGHIEM.md)
 
 ## Kiến trúc Monorepo
 
@@ -39,25 +42,12 @@ docker compose up --build
 - **PostgreSQL/PostGIS**: `localhost:5432`
 - **Redis**: `localhost:6380`
 
-## Huấn luyện mô hình AI (QGIS Labels → RF & U-Net)
+## Huấn luyện & Suy luận mô hình 4 lớp (2023–2026)
 
 ```bash
-# 1. Tải ảnh Sentinel-2 chuẩn của VQG Tràm Chim + template GeoJSON cho QGIS
-docker compose exec celery_worker python3 -m training.prepare_data download
+# Huấn luyện Mốc chuẩn 2026 (4 lớp: Tràm 1A/1B, Cỏ ngập nước, Mặt nước, Đất trống / Đê kênh) & xuất chuỗi 2023–2026
+docker compose exec celery_worker python3 -m scripts.train_anchor_2026
 
-# 2. Sau khi vẽ nhãn (class_id 1..7) trong QGIS, chuyển thành mask.tif khớp pixel
-docker compose exec celery_worker python3 -m training.prepare_data rasterize \
-  --vector /app/data/processed/labels.geojson \
-  --ref-tiff /app/data/raw/tramchim_2025_dry.tif \
-  --out-mask /app/data/processed/tramchim_mask.tif
-
-# 3. Chạy baseline Random Forest và huấn luyện U-Net trên GPU
-docker compose exec celery_worker python3 -m training.train_rf \
-  --image /app/data/raw/tramchim_2025_dry.tif \
-  --mask /app/data/processed/tramchim_mask.tif
-
-docker compose exec celery_worker python3 -m training.train_unet \
-  --image /app/data/raw/tramchim_2025_dry.tif \
-  --mask /app/data/processed/tramchim_mask.tif \
-  --out-weights /app/data/models/unet_resnet34.pt
+# Xuất Báo cáo Niên luận Word (.docx) theo chuẩn ĐH Đồng Tháp
+python3 scripts/build_nien_luan_docx.py
 ```

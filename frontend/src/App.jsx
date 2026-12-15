@@ -9,6 +9,9 @@ import {
   compareTasks,
   deleteTask,
   fetchActiveRetrainJob,
+  fetchActiveSuggestions,
+  fetchClassSuggestions,
+  fetchDisagreementSuperpixels,
   fetchRetrainStatus,
   fetchS2ReferenceMeta,
   fetchSystemStatus,
@@ -18,19 +21,23 @@ import {
   fetchWebLabels,
   generateActiveOverlay,
   getResultBundleUrl,
+  getSystemWebSocketUrl,
+  getTaskWebSocketUrl,
   getTrainWebSocketUrl,
   inspectWebLabel,
   magicWandLabel,
   preflightScenes,
   prelabelViewport,
-  rasterizeWebLabels,
   rollbackModelCheckpoint,
   sanitizeWebLabels,
+  saveManualPolygons,
+  startFastManualTrain,
   startRetrainUnet,
   submitPrediction,
 } from "./api/predict";
 import ControlPanel, { AOI_PRESETS } from "./components/ControlPanel";
 import DensityMap from "./components/DensityMap";
+import GuidedTourOverlay, { E2E_TOUR_STEPS } from "./components/GuidedTourOverlay";
 import {
   DEFAULT_S2_GRID_ORIGIN,
   MIN_LABEL_AREA_M2,
@@ -50,6 +57,17 @@ import {
 } from "./components/labelClasses";
 
 const STORAGE_KEY_LABELS = "tramchim_web_labels_v1";
+const STORAGE_KEY_TOUR = "tramchim_e2e_tour_enabled_v1";
+
+function loadInitialTourEnabled() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_TOUR);
+    if (raw === null) return true; // First visit auto-opens beginner E2E tour
+    return raw === "1" || raw === "true";
+  } catch {
+    return true;
+  }
+}
 
 function loadInitialLabels() {
   try {
@@ -141,6 +159,23 @@ function flattenLabelFeatures(rawList, fallbackClassId = 1, prefix = "imp") {
 export default function App() {
   const [activeTab, setActiveTab] = useState("analyze");
   const [aoiGeojson, setAoiGeojson] = useState(AOI_PRESETS[0].geojson);
+
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/aoi")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((fc) => {
+        const geom =
+          fc?.features?.[0]?.geometry ||
+          fc?.geometry ||
+          (fc?.type === "Polygon" || fc?.type === "MultiPolygon" ? fc : null);
+        if (alive && geom) setAoiGeojson(geom);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
   const [drawTarget, setDrawTarget] = useState(null); // null | "aoi" | "label"
   const [labelTool, setLabelTool] = useState("rect"); // "rect" | "lasso" | "poly" | "line" | "wand" | "probe" | "cluster" | "edit"
   const [lineBufferM, setLineBufferM] = useState(5);
@@ -151,7 +186,7 @@ export default function App() {
   const inspectSeqRef = useRef(0);
   const s2MetaPromiseRef = useRef(null);
   const [autoSnapLabels, setAutoSnapLabels] = useState(true);
-  const [wandTolerance, setWandTolerance] = useState(16);
+  const [wandTolerance, setWandTolerance] = useState(10);
   const [clusterK, setClusterK] = useState(5);
   const [selectedLabelId, setSelectedLabelId] = useState(null);
   const [draftCoords, setDraftCoords] = useState([]);
@@ -168,10 +203,24 @@ export default function App() {
   const [isWandLoading, setIsWandLoading] = useState(false);
   const [labelFeedback, setLabelFeedback] = useState(null);
   const [s2RefMeta, setS2RefMeta] = useState(null);
-  const [s2RefKind, setS2RefKind] = useState("none"); // "none" | "rgb" | "false"
+  const [s2RefKind, setS2RefKind] = useState("none"); // "none" | "rgb" | "false" | "swir"
+  const [s2Season, setS2Season] = useState("dry"); // "dry" | "flood"
+  const [s2Opacity, setS2Opacity] = useState(1.0);
+  const [swipeCompareEnabled, setSwipeCompareEnabled] = useState(false);
+  const [swipeSplitPct, setSwipeSplitPct] = useState(50);
+  const [activeSuggestions, setActiveSuggestions] = useState([]);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+  const [classHotspots, setClassHotspots] = useState({});
+  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
+  const [disagreementQueue, setDisagreementQueue] = useState([]);
+  const [disagreementIdx, setDisagreementIdx] = useState(0);
+  const [isReviewingDisagreement, setIsReviewingDisagreement] = useState(false);
+  const [isLoadingDisagreement, setIsLoadingDisagreement] = useState(false);
+  const [labeledBlocksGeojson, setLabeledBlocksGeojson] = useState(null);
+  const [blockStatsByClass, setBlockStatsByClass] = useState(null);
   const [isPeekingRgb, setIsPeekingRgb] = useState(false);
   const [showLabelGuide, setShowLabelGuide] = useState(false);
-  const [syncSatelliteColors, setSyncSatelliteColors] = useState(true);
+  const [syncSatelliteColors, setSyncSatelliteColors] = useState(false);
   const [showAnalysisInLabeling, setShowAnalysisInLabeling] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [retrainJobId, setRetrainJobId] = useState(null);
@@ -194,9 +243,13 @@ export default function App() {
   const peekCleanupRef = useRef(null);
   const spacePanUsedRef = useRef(false);
   const historyLoadSeqRef = useRef(0);
+  const historyAbortRef = useRef(null);
   const mapBoundsRef = useRef([105.51, 10.68, 105.59, 10.74]);
 
-  const [basemap, setBasemap] = useState("streets");
+  const [basemap, setBasemap] = useState("satellite");
+  const [wsRealtime, setWsRealtime] = useState({ connected: false, rttMs: null });
+  const [tourEnabled, setTourEnabled] = useState(loadInitialTourEnabled);
+  const [tourStep, setTourStep] = useState(0);
   const [viewMode, setViewMode] = useState("2d");
   const [opacity, setOpacity] = useState(0.72);
   const [showClassification, setShowClassification] = useState(false);
@@ -208,6 +261,8 @@ export default function App() {
 
   const [systemStatus, setSystemStatus] = useState(null);
   const [modelMode, setModelMode] = useState("auto");
+  const [gridSizeM, setGridSizeM] = useState(50);
+  const [smoothContours, setSmoothContours] = useState(true);
   const [startDate, setStartDate] = useState("2025-01-01");
   const [endDate, setEndDate] = useState("2025-03-31");
   const [taskId, setTaskId] = useState(null);
@@ -221,6 +276,8 @@ export default function App() {
   const [summaryStats, setSummaryStats] = useState(null);
   const [resultUrls, setResultUrls] = useState(null);
   const [densityGeojson, setDensityGeojson] = useState(null);
+  const [grassDensityGeojson, setGrassDensityGeojson] = useState(null);
+  const [densityLayerTarget, setDensityLayerTarget] = useState("melaleuca");
   const [compareData, setCompareData] = useState(null);
   const [history, setHistory] = useState([]);
   const [focusTrigger, setFocusTrigger] = useState(0);
@@ -236,10 +293,21 @@ export default function App() {
     }));
   }, []);
 
-  const loadCompletedTask = useCallback(async (item) => {
+  const loadCompletedTask = useCallback(async (item, { preserveAoi = false } = {}) => {
     const seq = (historyLoadSeqRef.current += 1);
+    if (historyAbortRef.current) {
+      try {
+        historyAbortRef.current.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    historyAbortRef.current = controller;
+    const signal = controller?.signal;
+
     setActiveTaskId(item.task_id);
-    if (item.aoi_geojson) setAoiGeojson(item.aoi_geojson);
+    if (!preserveAoi && item.aoi_geojson) setAoiGeojson(item.aoi_geojson);
     if (item.start_date) setStartDate(item.start_date);
     if (item.end_date) setEndDate(item.end_date);
     setSummaryStats(item.summary_stats || null);
@@ -253,17 +321,24 @@ export default function App() {
         : null
     );
     if (item.result_geojson_url) {
+      const grassUrl = item.summary_stats?.grass_geojson_url || `/api/results/${item.task_id}/grass_density.geojson`;
       try {
-        const res = await fetch(item.result_geojson_url);
+        const [res, gRes] = await Promise.all([
+          fetch(item.result_geojson_url, { signal }),
+          fetch(grassUrl, { signal }).catch(() => null),
+        ]);
         if (seq !== historyLoadSeqRef.current) return;
-        if (res.ok) {
-          setDensityGeojson(await res.json());
-        } else {
-          setDensityGeojson(null);
-        }
-      } catch {
+        const [melData, grassData] = await Promise.all([
+          res && res.ok ? res.json() : Promise.resolve(null),
+          gRes && gRes.ok ? gRes.json() : Promise.resolve(null),
+        ]);
         if (seq !== historyLoadSeqRef.current) return;
+        setDensityGeojson(melData);
+        setGrassDensityGeojson(grassData);
+      } catch (err) {
+        if (err?.name === "AbortError" || seq !== historyLoadSeqRef.current) return;
         setDensityGeojson(null);
+        setGrassDensityGeojson(null);
       }
       if (seq !== historyLoadSeqRef.current) return;
       setFocusTrigger((n) => n + 1);
@@ -285,7 +360,14 @@ export default function App() {
       setSystemStatus(sys);
       if (!didAutoLoadRef.current) {
         didAutoLoadRef.current = true;
-        const latestSuccess = items.find((i) => i.status === "SUCCESS" && i.result_geojson_url);
+        const _taskHa = (i) =>
+          Number(
+            i?.summary_stats?.valid_area_ha ||
+              i?.summary_stats?.aoi_area_ha ||
+              Object.values(i?.summary_stats?.landcover_ha || {}).reduce((s, v) => s + Number(v || 0), 0)
+          );
+        const latestFullPark = items.find((i) => i.status === "SUCCESS" && i.result_geojson_url && _taskHa(i) >= 6500);
+        const latestSuccess = latestFullPark || items.find((i) => i.status === "SUCCESS" && i.result_geojson_url);
         if (latestSuccess) {
           await loadCompletedTask(latestSuccess);
         }
@@ -459,62 +541,198 @@ export default function App() {
   }, [retrainJobId, retrainStatus]);
 
   useEffect(() => {
+    if (typeof window === "undefined" || typeof WebSocket === "undefined") return undefined;
+    let closed = false;
+    let ws = null;
+    let pingTimer = null;
+    let retryTimer = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket(getSystemWebSocketUrl());
+        ws.onopen = () => {
+          attempt = 0;
+          setWsRealtime((prev) => ({ ...prev, connected: true }));
+          try {
+            ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
+          } catch {
+            // Ignore
+          }
+          pingTimer = setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
+              } catch {
+                // Ignore
+              }
+            }
+          }, 8000);
+        };
+        ws.onmessage = (evt) => {
+          if (closed) return;
+          try {
+            const msg = JSON.parse(evt.data);
+            if (msg.type === "pong" && typeof msg.t === "number") {
+              const rtt = Math.max(1, Math.round(performance.now() - msg.t));
+              setWsRealtime({ connected: true, rttMs: rtt });
+            } else if (msg.system) {
+              setSystemStatus(msg.system);
+              if (msg.type === "event" && (msg.event === "task_done" || msg.event === "train_done")) {
+                refreshHistoryAndSystem();
+              }
+            }
+          } catch {
+            // Ignore malformed WS frame
+          }
+        };
+        const scheduleReconnect = () => {
+          if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (closed) return;
+          setWsRealtime((prev) => ({ ...prev, connected: false }));
+          const waitMs = Math.min(5000, 1000 * Math.pow(2, attempt));
+          attempt += 1;
+          retryTimer = setTimeout(connect, waitMs);
+        };
+        ws.onerror = () => {
+          ws?.close();
+        };
+        ws.onclose = scheduleReconnect;
+      } catch {
+        setWsRealtime({ connected: false, rttMs: null });
+      }
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (pingTimer) clearInterval(pingTimer);
+      if (retryTimer) clearTimeout(retryTimer);
+      if (ws && ws.readyState < 2) ws.close();
+    };
+  }, [refreshHistoryAndSystem]);
+
+  useEffect(() => {
     if (!taskId) return undefined;
     let cancelled = false;
+    let ws = null;
+    let pollTimer = null;
+    let terminalHandled = false;
+    let transientErrors = 0;
 
-    const timer = setInterval(async () => {
-      try {
-        const data = await fetchTaskStatus(taskId);
-        if (cancelled) return;
-        setProgressPct(data.progress_pct ?? 10);
-        setProgressLabel(data.progress_label || data.status);
-        setStatus(`Trạng thái: ${data.status}`);
-        setStatusTone("running");
+    const handleTaskUpdate = async (data) => {
+      if (cancelled || terminalHandled || !data) return;
+      setProgressPct(data.progress_pct ?? 10);
+      setProgressLabel(data.progress_label || data.status);
+      setStatus(`Trạng thái: ${data.status}`);
+      setStatusTone("running");
 
-        if (data.status === "SUCCESS") {
-          setCompareData(null);
-          setSummaryStats(data.summary_stats || null);
-          setResultUrls({
-            geojson: data.result_geojson_url,
-            tiff: data.result_tiff_url,
-            composite: data.result_composite_url || `/api/results/${data.task_id}/composite.tif`,
-          });
-          if (data.result_geojson_url) {
-            const res = await fetch(data.result_geojson_url);
-            if (!cancelled) {
-              setDensityGeojson(res.ok ? await res.json() : null);
-            }
-          } else {
-            setDensityGeojson(null);
-          }
-          if (cancelled) return;
-          setFocusTrigger((n) => n + 1);
-          setProgressPct(100);
-          setProgressLabel("Hoàn tất");
-          setStatus("Hoàn tất phân tích");
-          setStatusTone("info");
-          setIsLoading(false);
-          setTaskId(null);
-          refreshHistoryAndSystem();
-        } else if (data.status === "FAILED") {
-          setStatus(`Lỗi: ${data.error_message || "Task failed"}`);
-          setStatusTone("error");
-          setIsLoading(false);
-          setTaskId(null);
-          refreshHistoryAndSystem();
+      if (data.status === "SUCCESS") {
+        terminalHandled = true;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
         }
-      } catch (err) {
+        setCompareData(null);
+        setSummaryStats(data.summary_stats || null);
+        setResultUrls({
+          geojson: data.result_geojson_url,
+          tiff: data.result_tiff_url,
+          composite: data.result_composite_url || `/api/results/${data.task_id}/composite.tif`,
+        });
+        if (data.result_geojson_url) {
+          const grassUrl = data.summary_stats?.grass_geojson_url || `/api/results/${data.task_id}/grass_density.geojson`;
+          try {
+            const [res, gRes] = await Promise.all([
+              fetch(data.result_geojson_url),
+              fetch(grassUrl).catch(() => null),
+            ]);
+            const [melData, grassData] = await Promise.all([
+              res && res.ok ? res.json() : Promise.resolve(null),
+              gRes && gRes.ok ? gRes.json() : Promise.resolve(null),
+            ]);
+            if (!cancelled) {
+              setDensityGeojson(melData);
+              setGrassDensityGeojson(grassData);
+            }
+          } catch {
+            if (!cancelled) {
+              setDensityGeojson(null);
+              setGrassDensityGeojson(null);
+            }
+          }
+        } else {
+          setDensityGeojson(null);
+          setGrassDensityGeojson(null);
+        }
         if (cancelled) return;
-        setStatus(`Lỗi polling: ${err.message}`);
+        setFocusTrigger((n) => n + 1);
+        setProgressPct(100);
+        setProgressLabel("Hoàn tất");
+        setStatus("Hoàn tất phân tích");
+        setStatusTone("info");
+        setIsLoading(false);
+        setTaskId(null);
+        refreshHistoryAndSystem();
+      } else if (data.status === "FAILED") {
+        terminalHandled = true;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        setStatus(`Lỗi: ${data.error_message || "Task failed"}`);
         setStatusTone("error");
         setIsLoading(false);
         setTaskId(null);
+        refreshHistoryAndSystem();
       }
-    }, 2000);
+    };
+
+    const startFallbackPoll = () => {
+      if (pollTimer || cancelled || terminalHandled) return;
+      pollTimer = setInterval(async () => {
+        try {
+          const data = await fetchTaskStatus(taskId);
+          transientErrors = 0;
+          await handleTaskUpdate(data);
+        } catch (err) {
+          transientErrors += 1;
+          if (!cancelled && transientErrors >= 8) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            setStatus(`Mất kết nối theo dõi tác vụ: ${err.message}`);
+            setStatusTone("error");
+            setIsLoading(false);
+            setTaskId(null);
+          }
+        }
+      }, 2000);
+    };
+
+    try {
+      ws = new WebSocket(getTaskWebSocketUrl(taskId));
+      ws.onmessage = (evt) => {
+        if (cancelled) return;
+        try {
+          handleTaskUpdate(JSON.parse(evt.data));
+        } catch {
+          // Ignore malformed WS frame
+        }
+      };
+      ws.onerror = startFallbackPoll;
+      ws.onclose = startFallbackPoll;
+    } catch {
+      startFallbackPoll();
+    }
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (ws && ws.readyState < 2) ws.close();
+      if (pollTimer) clearInterval(pollTimer);
     };
   }, [taskId, refreshHistoryAndSystem]);
 
@@ -538,6 +756,8 @@ export default function App() {
         startDate,
         endDate,
         modelMode,
+        gridSizeM,
+        smoothContours,
       });
       setTaskId(res.task_id);
       setActiveTaskId(res.task_id);
@@ -623,7 +843,11 @@ export default function App() {
       try {
         const meta = await fetchS2ReferenceMeta();
         setS2RefMeta(meta);
-        [meta?.false_url, meta?.rgb_url].filter(Boolean).forEach((url) => {
+        // Preload only lightweight ~350 KB previews (never the 47.5 MB full PNGs when XYZ tiles exist)
+        const lightUrls = meta?.false_tiles_url
+          ? [meta?.false_preview_url, meta?.rgb_preview_url].filter(Boolean)
+          : [meta?.false_url, meta?.rgb_url].filter(Boolean);
+        lightUrls.forEach((url) => {
           const img = new window.Image();
           img.decoding = "async";
           img.src = url;
@@ -762,7 +986,7 @@ export default function App() {
         .then((res) => {
           if (seq !== inspectSeqRef.current) return;
           const sugCid = Number(res?.suggested_class_id || res?.suggestions?.[0]?.class_id || 0);
-          if (sugCid >= 1 && sugCid <= 7) {
+          if (sugCid >= 1 && sugCid <= 4) {
             setSelectedLabelClass(sugCid);
             const sugMeta = getLabelClassMeta(sugCid);
             const topConf = res?.suggestions?.[0]?.confidence;
@@ -954,39 +1178,21 @@ export default function App() {
   };
 
   const handleSelectHistoryTask = async (item) => {
-    const seq = (historyLoadSeqRef.current += 1);
     setCompareData(null);
+    if (item.status === "SUCCESS" && item.result_geojson_url) {
+      await loadCompletedTask(item);
+      return;
+    }
+    historyLoadSeqRef.current += 1;
     setActiveTaskId(item.task_id);
     if (item.aoi_geojson) setAoiGeojson(item.aoi_geojson);
     if (item.start_date) setStartDate(item.start_date);
     if (item.end_date) setEndDate(item.end_date);
     setSummaryStats(item.summary_stats || null);
-    setResultUrls(
-      item.result_geojson_url || item.result_tiff_url
-        ? {
-            geojson: item.result_geojson_url,
-            tiff: item.result_tiff_url,
-            composite: item.result_composite_url || `/api/results/${item.task_id}/composite.tif`,
-          }
-        : null
-    );
-
-    if (item.status === "SUCCESS" && item.result_geojson_url) {
-      try {
-        const res = await fetch(item.result_geojson_url);
-        if (seq !== historyLoadSeqRef.current) return;
-        setDensityGeojson(res.ok ? await res.json() : null);
-        setFocusTrigger((n) => n + 1);
-        setStatus(`Đang xem kết quả ${item.start_date} → ${item.end_date}`);
-        setStatusTone("info");
-      } catch (err) {
-        if (seq !== historyLoadSeqRef.current) return;
-        setDensityGeojson(null);
-        setStatus(`Không tải được GeoJSON: ${err.message}`);
-        setStatusTone("error");
-      }
-    } else if (item.status === "FAILED") {
+    setResultUrls(null);
+    if (item.status === "FAILED") {
       setDensityGeojson(null);
+      setGrassDensityGeojson(null);
       setStatus(`Lỗi: ${item.error_message || "Task failed"}`);
       setStatusTone("error");
     } else {
@@ -1005,6 +1211,7 @@ export default function App() {
         setSummaryStats(null);
         setResultUrls(null);
         setDensityGeojson(null);
+        setGrassDensityGeojson(null);
       }
       setCompareData((prev) =>
         prev?.base_task?.task_id === idToDelete || prev?.target_task?.task_id === idToDelete ? null : prev
@@ -1274,11 +1481,23 @@ export default function App() {
     [handleBeginLabelEdit, handleUpdateLabelFeatureRing]
   );
 
-  const handleFocusCoord = useCallback((lng, lat, zoom = 15.5) => {
-    const x = Number(lng);
-    const y = Number(lat);
+  const handleFocusCoord = useCallback((lngOrObj, latOrZoom, maybeZoom = 15.5) => {
+    let rawLng = lngOrObj;
+    let rawLat = latOrZoom;
+    let z = maybeZoom;
+    if (Array.isArray(lngOrObj)) {
+      rawLng = lngOrObj[0];
+      rawLat = lngOrObj[1];
+      z = typeof latOrZoom === "number" ? latOrZoom : 15.5;
+    } else if (lngOrObj && typeof lngOrObj === "object") {
+      rawLng = lngOrObj.lng ?? lngOrObj.lon;
+      rawLat = lngOrObj.lat;
+      z = typeof latOrZoom === "number" ? latOrZoom : 15.5;
+    }
+    const x = Number(rawLng);
+    const y = Number(rawLat);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    setFlyToRequest({ lng: x, lat: y, zoom, ts: Date.now() });
+    setFlyToRequest({ lng: x, lat: y, zoom: z, ts: Date.now() });
   }, []);
 
   const handleFocusLabelFeature = useCallback(
@@ -1544,7 +1763,7 @@ export default function App() {
           .join(" • ");
         setLabelFeedback({
           tone: "info",
-          text: `K-Means bóc tách ${returned.length} đa giác. Click chọn đa giác để đổi lớp 1–7 ngay trên thanh nổi phía trên bản đồ. (${summary})`,
+          text: `K-Means bóc tách ${returned.length} đa giác. Click chọn đa giác để đổi lớp 1–4 ngay trên thanh nổi phía trên bản đồ. (${summary})`,
         });
       } catch (err) {
         setLabelFeedback({ tone: "error", text: `Lỗi phân cụm K-Means: ${err.message}` });
@@ -1572,14 +1791,17 @@ export default function App() {
           tolerance: wandTolerance,
           minAreaM2: MIN_LABEL_AREA_M2,
         });
-        const feat = res?.feature;
-        if (!feat) throw new Error("Không tạo được đa giác từ Đũa thần.");
+        const rawFeat = res?.feature || (res?.type === "Feature" ? res : null);
+        if (!rawFeat?.geometry) throw new Error("Không tạo được đa giác từ Đũa thần.");
+        const feat = rawFeat.id ? rawFeat : { ...rawFeat, id: `wand-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` };
+        const areaM2 = res?.area_m2 ?? feat.properties?.area_m2 ?? computeFeatureAreaM2(feat);
+        const meanNdvi = res?.mean_ndvi ?? feat.properties?.mean_ndvi;
         commitLabelFeatures((prev) => [...prev, feat]);
         handleSelectLabelFeature(feat.id);
         setShowWebLabels(true);
         setLabelFeedback({
           tone: "info",
-          text: `Đũa thần: Đã tạo vùng lớp ${meta.id} (${meta.name}) • ${res.area_m2} m² (NDVI ${res.mean_ndvi}). Click điểm khác để tiếp tục.`,
+          text: `Đũa thần: Đã tạo vùng lớp ${meta.id} (${meta.name}) • ${areaM2} m²${meanNdvi != null ? ` (NDVI ${meanNdvi})` : ""}. Click điểm khác để tiếp tục.`,
         });
         if (autoInspectEnabled) {
           runFeatureInspect(feat.geometry, null, Number(selectedLabelClass), { kind: "feature", featureId: feat.id });
@@ -1642,8 +1864,13 @@ export default function App() {
         return;
       }
 
-      if (/^[1-7]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (/^[1-4]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const clsId = Number(e.key);
+        if (isReviewingDisagreement && disagreementQueue[disagreementIdx]) {
+          e.preventDefault();
+          handleConfirmDisagreementClass(clsId);
+          return;
+        }
         const meta = getLabelClassMeta(clsId);
         setSelectedLabelClass(clsId);
         if (drawTarget === "label" && labelTool === "edit" && selectedLabelId) {
@@ -1656,6 +1883,18 @@ export default function App() {
         return;
       }
 
+      if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleStartLabelDrawing("wand");
+        return;
+      }
+
+      if (e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleStartLabelDrawing("poly");
+        return;
+      }
+
       if (e.key === "Enter") {
         const minPts = drawTarget === "label" && labelTool === "line" ? 2 : 3;
         if (
@@ -1664,12 +1903,17 @@ export default function App() {
         ) {
           e.preventDefault();
           handleFinishDrawing();
+        } else if (activeTab === "labeling" && labelFeatures.length > 0 && !isSavingLabels) {
+          e.preventDefault();
+          handleSaveLabelsToBackend();
         }
         return;
       }
 
       if (e.key === "Escape") {
-        if (showLabelGuide) {
+        if (isReviewingDisagreement) {
+          handleStopDisagreementReview();
+        } else if (showLabelGuide) {
           setShowLabelGuide(false);
         } else if (draftCoords.length > 0) {
           setDraftCoords([]);
@@ -1733,6 +1977,9 @@ export default function App() {
     selectedLabelId,
     isDrawing,
     showLabelGuide,
+    isReviewingDisagreement,
+    disagreementQueue,
+    disagreementIdx,
     handleUndoLabelAction,
     handleFinishDrawing,
     handleChangeLabelFeatureClass,
@@ -1773,36 +2020,23 @@ export default function App() {
       return false;
     }
     setIsSavingLabels(true);
-    setLabelFeedback({ tone: "running", text: "Đang buffer đường + rasterize nhãn & cắt patch 256×256..." });
+    setLabelFeedback({ tone: "running", text: "Đang lưu PostGIS, co viền 1px (>=40m) & rasterize mask 10m..." });
     try {
       const fc = buildCleanLabelFc();
-      const res = await rasterizeWebLabels(fc);
-      if (Array.isArray(res.cleaned_geojson?.features)) {
-        const synced = flattenLabelFeatures(res.cleaned_geojson.features, 1, "cln");
-        commitLabelFeatures(synced);
-        setSelectedLabelId(null);
-      }
+      const res = await saveManualPolygons(fc);
       setMaskDirty(false);
-      const clsSummary = Object.entries(res.class_pixels || {})
-        .filter(([, px]) => Number(px) > 0)
-        .map(([k, px]) => `${k.split(":")[1] || k}: ${px} px`)
+      if (res.per_class) setBlockStatsByClass(res.per_class);
+      if (res.labeled_blocks) setLabeledBlocksGeojson(res.labeled_blocks);
+      refreshTrainStats();
+
+      const clsSummary = Object.values(res.per_class || {})
+        .map((c) => `${c.name}: ${c.polygons}v/${c.blocks_1km}k`)
         .join(" • ");
-      const outWarn = res.outside_bounds > 0 ? ` (${res.outside_bounds} hình ngoài biên)` : "";
-      const hygieneParts = [];
-      if (Number(res.repaired_geometries) > 0) hygieneParts.push(`sửa ${res.repaired_geometries} hình tự cắt`);
-      if (Number(res.dropped_small_polygons) > 0) hygieneParts.push(`lọc ${res.dropped_small_polygons} vùng < 400 m²`);
-      const hygieneNote = hygieneParts.length > 0 ? ` • Tự làm sạch: ${hygieneParts.join(", ")}` : "";
-      if (res.train_stats) {
-        setTrainStats(res.train_stats);
-      } else {
-        refreshTrainStats();
-      }
-      setServerDiagnostics(Array.isArray(res.polygon_diagnostics) ? res.polygon_diagnostics : []);
+      const rast = res.rasterize || {};
+      const erodedNote = rast.eroded_polygons > 0 ? ` (co viền ${rast.eroded_polygons} vùng)` : "";
       setLabelFeedback({
-        tone: res.warnings?.length || res.tiles_written === 0 ? "running" : "info",
-        text: `Đã ép mask_2025.tif (${res.polygons} hình${outWarn} → ${res.tiles_written} patch train)${hygieneNote}${clsSummary ? ` — ${clsSummary}` : ""}.`,
-        previewUrl: res.preview_png_url ? `${res.preview_png_url}?t=${Date.now()}` : null,
-        warnings: res.warnings || [],
+        tone: rast.tiles_written === 0 ? "running" : "info",
+        text: `Đã lưu PostGIS & ép mask (${res.polygons} vùng${erodedNote} → ${rast.tiles_written || 0} patch train). ${clsSummary}`,
       });
       return true;
     } catch (err) {
@@ -1813,12 +2047,201 @@ export default function App() {
     }
   };
 
+  const handleNextActiveSuggestion = async () => {
+    setIsLoadingSuggestions(true);
+    try {
+      let list = activeSuggestions;
+      let idx = activeSuggestionIdx;
+      if (!list || list.length === 0) {
+        const res = await fetchActiveSuggestions(25);
+        list = res?.suggestions || [];
+        setActiveSuggestions(list);
+        idx = 0;
+      }
+      if (!list.length) {
+        const msg = `Không còn ô ${gridSizeM}×${gridSizeM}m nào chưa gán nhãn có độ bất định cao.`;
+        setStatus(msg);
+        setStatusTone("info");
+        setLabelFeedback({ tone: "info", text: msg });
+        return;
+      }
+      const target = list[idx % list.length];
+      setActiveSuggestionIdx((idx + 1) % list.length);
+      handleFocusCoord(target.lng, target.lat, 14.5);
+      const msg = `Gợi ý #${(idx % list.length) + 1}/${list.length} (${target.zone}, khối ${target.block_id}, entropy=${target.entropy}) — hãy chấm nhãn vùng này!`;
+      setStatus(msg);
+      setStatusTone("info");
+      setLabelFeedback({ tone: "info", text: msg });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi tải điểm gợi ý: ${err.message}` });
+    } finally {
+      setIsLoadingSuggestions(false);
+    }
+  };
+
+  const handleFindClassHotspot = async () => {
+    const cid = Number(selectedLabelClass) || 4;
+    setIsLoadingSuggestions(true);
+    try {
+      let entry = classHotspots[cid];
+      if (!entry || !entry.list?.length) {
+        const res = await fetchClassSuggestions(cid, 12);
+        entry = { list: res?.suggestions || [], idx: 0 };
+      }
+      if (!entry.list.length) {
+        const msg = `Không tìm thấy vùng nổi bật rõ cho lớp ${cid}.`;
+        setStatus(msg);
+        setStatusTone("info");
+        setLabelFeedback({ tone: "info", text: msg });
+        return;
+      }
+      const curIdx = entry.idx % entry.list.length;
+      const target = entry.list[curIdx];
+      setClassHotspots((prev) => ({
+        ...prev,
+        [cid]: { list: entry.list, idx: (curIdx + 1) % entry.list.length },
+      }));
+      handleFocusCoord(target.lng, target.lat, 15.5);
+      const msg = `Đã bay tới điểm mẫu Lớp ${cid} (${target.class_name}) #${curIdx + 1}/${entry.list.length} (khối ${target.block_id}) — giữ R soi RGB hoặc bấm W Đũa thần / Vẽ Đường!`;
+      setStatus(msg);
+      setStatusTone("info");
+      setLabelFeedback({ tone: "info", text: msg });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi tìm mẫu lớp ${cid}: ${err.message}` });
+    } finally {
+      setIsLoadingSuggestions(false);
+    }
+  };
+
+  const activeReviewFeature = useMemo(() => {
+    if (!isReviewingDisagreement || !disagreementQueue[disagreementIdx]) return null;
+    const item = disagreementQueue[disagreementIdx];
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: item.id,
+          geometry: item.geometry,
+          properties: {
+            sid: item.sid,
+            gbdt_class: item.gbdt_class,
+            unet_class: item.unet_class,
+          },
+        },
+      ],
+    };
+  }, [isReviewingDisagreement, disagreementQueue, disagreementIdx]);
+
+  const handleStartDisagreementReview = async () => {
+    setIsLoadingDisagreement(true);
+    try {
+      const res = await fetchDisagreementSuperpixels(30);
+      const items = res?.items || [];
+      if (!items.length) {
+        setStatus("Không còn mảng bất đồng nào chưa gán nhãn.");
+        setStatusTone("info");
+        setIsReviewingDisagreement(false);
+        return;
+      }
+      setDisagreementQueue(items);
+      setDisagreementIdx(0);
+      setIsReviewingDisagreement(true);
+      setDrawTarget(null);
+      if (s2RefKind === "none") handleSelectS2Ref("false");
+      handleFocusCoord(items[0].lng, items[0].lat, 16.0);
+      const msg = `Bắt đầu duyệt ${items.length} mảng AI phân vân — bấm phím 1..4 hoặc click lớp để chốt 1-click!`;
+      setStatus(msg);
+      setStatusTone("info");
+      setLabelFeedback({ tone: "info", text: msg });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Lỗi tải mảng bất đồng: ${err.message}` });
+    } finally {
+      setIsLoadingDisagreement(false);
+    }
+  };
+
+  const handleConfirmDisagreementClass = (clsId) => {
+    const item = disagreementQueue[disagreementIdx];
+    if (!item) return;
+    const meta = getLabelClassMeta(clsId);
+    const newFeat = {
+      type: "Feature",
+      id: `disagree_${item.sid}_${Date.now()}`,
+      geometry: item.geometry,
+      properties: {
+        class_id: clsId,
+        class_name: meta.name,
+        source: "ai_disagreement_1click",
+        sid: item.sid,
+      },
+    };
+    pushUndoSnapshot(labelFeaturesRef.current);
+    setLabelFeatures((prev) => [...prev, newFeat]);
+    setMaskDirty(true);
+
+    const nextIdx = disagreementIdx + 1;
+    if (nextIdx < disagreementQueue.length) {
+      setDisagreementIdx(nextIdx);
+      const nxt = disagreementQueue[nextIdx];
+      handleFocusCoord(nxt.lng, nxt.lat, 16.0);
+      setStatus(`Đã chốt Lớp ${clsId} (${meta.name}) • Mảng #${nextIdx + 1}/${disagreementQueue.length}`);
+    } else {
+      setIsReviewingDisagreement(false);
+      setStatus(`Hoàn thành duyệt tất cả ${disagreementQueue.length} mảng phân vân! Hãy bấm Lưu & Ép Mask AI.`);
+    }
+    setStatusTone("info");
+  };
+
+  const handleSkipDisagreement = () => {
+    const nextIdx = disagreementIdx + 1;
+    if (nextIdx < disagreementQueue.length) {
+      setDisagreementIdx(nextIdx);
+      const nxt = disagreementQueue[nextIdx];
+      handleFocusCoord(nxt.lng, nxt.lat, 16.0);
+    } else {
+      setIsReviewingDisagreement(false);
+      setStatus("Đã duyệt hết danh sách mảng phân vân.");
+    }
+  };
+
+  const handleStopDisagreementReview = () => {
+    setIsReviewingDisagreement(false);
+    setStatus("Đã thoát chế độ duyệt mảng phân vân.");
+    setStatusTone("info");
+  };
+
+  const handleTriggerFastManualTrain = async () => {
+    try {
+      if (maskDirty && labelFeaturesRef.current.length > 0) {
+        setLabelFeedback({ tone: "running", text: "Đang lưu & ép mask nhãn tay trước khi train nhanh..." });
+        const saved = await handleSaveLabelsToBackend();
+        if (!saved) return;
+      }
+      const res = await startFastManualTrain(25, trainEncoder);
+      setRetrainJobId(res.job_id);
+      setRetrainStatus({
+        job_id: res.job_id,
+        status: "RUNNING",
+        label: "Đang train nhanh 4 lớp (RF/LightGBM ~15s + U-Net 2025)...",
+        progress_pct: 5,
+        history: [],
+      });
+      setLabelFeedback({
+        tone: "running",
+        text: `Đang chạy Train nhanh 4 lớp trên nhãn tay & xuất mật độ ${gridSizeM}×${gridSizeM}m...`,
+      });
+    } catch (err) {
+      setLabelFeedback({ tone: "error", text: `Không khởi chạy được train nhanh: ${err.message}` });
+    }
+  };
+
   const handleTriggerRetrain = async () => {
     try {
       if (!maskDirty && labelFeaturesRef.current.length === 0 && (!trainStats || Number(trainStats.patches || 0) === 0)) {
         setLabelFeedback({
           tone: "error",
-          text: "Chưa có mẫu nhãn nào để học: Bước 1 hãy chọn lớp (1..7) và vẽ ít nhất 2–3 vùng trên bản đồ → Bước 2 bấm Lưu & Ép Mask AI.",
+          text: "Chưa có mẫu nhãn nào để học: Bước 1 hãy chọn lớp (1..4) và vẽ ít nhất 10 vùng lõi/lớp trên bản đồ → Bước 2 bấm Lưu & Ép Mask AI.",
         });
         return;
       }
@@ -1926,12 +2349,79 @@ export default function App() {
     },
     [selectedLabelId, labelTool, handleChangeLabelFeatureClass, handleSelectLabelFeature]
   );
+  const activeFalseUrl = s2Season === "flood" ? (s2RefMeta?.flood_false_url || s2RefMeta?.false_url || null) : (s2RefMeta?.false_url || null);
+  const activeSwirUrl = s2Season === "flood" ? (s2RefMeta?.flood_swir_url || s2RefMeta?.swir_url || null) : (s2RefMeta?.swir_url || null);
+  const activeRgbUrl = s2Season === "flood" ? (s2RefMeta?.flood_rgb_url || s2RefMeta?.rgb_url || null) : (s2RefMeta?.rgb_url || null);
+  const activeFalseTilesUrl =
+    s2Season === "flood"
+      ? (s2RefMeta?.flood_false_tiles_url || s2RefMeta?.false_tiles_url || null)
+      : (s2RefMeta?.false_tiles_url || null);
+  const activeRgbTilesUrl =
+    s2Season === "flood"
+      ? (s2RefMeta?.flood_rgb_tiles_url || s2RefMeta?.rgb_tiles_url || null)
+      : (s2RefMeta?.rgb_tiles_url || null);
+  const activeFalsePreviewUrl =
+    s2Season === "flood"
+      ? (s2RefMeta?.flood_false_preview_url || s2RefMeta?.false_preview_url || null)
+      : (s2RefMeta?.false_preview_url || null);
+  const activeRgbPreviewUrl =
+    s2Season === "flood"
+      ? (s2RefMeta?.flood_rgb_preview_url || s2RefMeta?.rgb_preview_url || null)
+      : (s2RefMeta?.rgb_preview_url || null);
+
+  const matchingCachedTask = useMemo(() => {
+    const bboxKey = (geom) => {
+      if (!geom?.coordinates) return "";
+      let w = Infinity;
+      let s = Infinity;
+      let e = -Infinity;
+      let n = -Infinity;
+      const walk = (arr) => {
+        if (!Array.isArray(arr)) return;
+        if (typeof arr[0] === "number" && typeof arr[1] === "number") {
+          w = Math.min(w, arr[0]);
+          e = Math.max(e, arr[0]);
+          s = Math.min(s, arr[1]);
+          n = Math.max(n, arr[1]);
+        } else {
+          arr.forEach(walk);
+        }
+      };
+      walk(geom.coordinates);
+      return Number.isFinite(w) ? `${w.toFixed(3)},${s.toFixed(3)},${e.toFixed(3)},${n.toFixed(3)}` : "";
+    };
+    const curKey = bboxKey(aoiGeojson);
+    const curGrid = Number(gridSizeM || 50);
+    return (
+      history.find((item) => {
+        if (item.status !== "SUCCESS" || !item.result_geojson_url) return false;
+        if (item.start_date !== startDate || item.end_date !== endDate) return false;
+        const itemGrid = Number(item.summary_stats?.grid_size_m || 50);
+        if (itemGrid !== curGrid) return false;
+        if (item.aoi_geojson && curKey) {
+          return bboxKey(item.aoi_geojson) === curKey;
+        }
+        return true;
+      }) || null
+    );
+  }, [history, startDate, endDate, gridSizeM, aoiGeojson]);
+
+  const handleLoadCachedTask = useCallback(
+    (item) => {
+      if (!item) return;
+      setCompareData(null);
+      loadCompletedTask(item, { preserveAoi: true });
+    },
+    [loadCompletedTask]
+  );
   const s2RefOverlayUrl =
     effectiveS2RefKind === "rgb"
-      ? s2RefMeta?.rgb_url || null
-      : effectiveS2RefKind === "false"
-        ? s2RefMeta?.false_url || null
-        : null;
+      ? activeRgbUrl
+      : effectiveS2RefKind === "swir"
+        ? activeSwirUrl
+        : effectiveS2RefKind === "false"
+          ? activeFalseUrl
+          : null;
   const s2RefBounds = s2RefMeta?.bounds || null;
   const s2GridOrigin = s2RefMeta?.bounds
     ? [s2RefMeta.bounds[0], s2RefMeta.bounds[3]]
@@ -1942,10 +2432,67 @@ export default function App() {
       : "#d84315";
   const hideAnalysisLayers = activeTab === "labeling" && !showAnalysisInLabeling;
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_TOUR, tourEnabled ? "1" : "0");
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [tourEnabled]);
+
+  const handleTabSwitch = useCallback(
+    (nextTab) => {
+      setActiveTab(nextTab);
+      if (nextTab === "labeling") {
+        setShowWebLabels(true);
+        handleSelectS2Ref("false");
+        if (!trainStats && !trainStatsLoading) {
+          refreshTrainStats();
+        }
+        if (!drawTarget || drawTarget === "aoi") {
+          handleStartLabelDrawing(labelTool);
+        }
+      } else {
+        if (drawTarget === "label") setDrawTarget(null);
+        setDraftCoords([]);
+        setSelectedLabelId(null);
+        inspectSeqRef.current += 1;
+        setInspectLoading(false);
+        setInspectResult(null);
+        setS2RefKind("none");
+        setActiveOverlayKind("none");
+        setSwipeCompareEnabled(false);
+        setIsReviewingDisagreement(false);
+        stopPeekingRgb();
+      }
+    },
+    [drawTarget, handleSelectS2Ref, handleStartLabelDrawing, labelTool, refreshTrainStats, stopPeekingRgb, trainStats, trainStatsLoading]
+  );
+
+  const handleToggleTour = useCallback(() => {
+    setTourEnabled((prev) => !prev);
+  }, []);
+
+  const handlePrepareTourStep = useCallback(
+    (step) => {
+      if (!step) return;
+      setSidebarCollapsed(false);
+      if (step.tab && step.tab !== activeTab) {
+        handleTabSwitch(step.tab);
+      }
+    },
+    [activeTab, handleTabSwitch]
+  );
+
   return (
     <div style={{ width: "100vw", height: "100vh", position: "relative" }}>
       <DensityMap
-        densityGeojson={densityGeojson}
+        densityGeojson={
+          densityLayerTarget === "grass" && grassDensityGeojson?.features?.length
+            ? grassDensityGeojson
+            : densityGeojson
+        }
+        densityLayerTarget={densityLayerTarget}
         compareData={compareData}
         aoiGeojson={aoiGeojson}
         basemap={basemap}
@@ -1959,10 +2506,20 @@ export default function App() {
         previewPngUrl={summaryStats?.preview_png_url || null}
         previewBounds={summaryStats?.preview_bounds || null}
         s2RefUrl={s2RefOverlayUrl}
-        s2FalseUrl={s2RefMeta?.false_url || null}
-        s2RgbUrl={s2RefMeta?.rgb_url || null}
+        s2FalseUrl={activeFalseUrl}
+        s2SwirUrl={activeSwirUrl}
+        s2RgbUrl={activeRgbUrl}
+        s2FalseTilesUrl={activeFalseTilesUrl}
+        s2RgbTilesUrl={activeRgbTilesUrl}
+        s2FalsePreviewUrl={activeFalsePreviewUrl}
+        s2RgbPreviewUrl={activeRgbPreviewUrl}
         s2RefBounds={s2RefBounds}
         s2RefKind={effectiveS2RefKind}
+        s2Opacity={s2Opacity}
+        swipeCompareEnabled={swipeCompareEnabled}
+        swipeSplitPct={swipeSplitPct}
+        onChangeSwipeSplitPct={setSwipeSplitPct}
+        labeledBlocksGeojson={labeledBlocksGeojson}
         seasonal={seasonal}
         isPeekingRgb={isPeekingRgb}
         onStartPeekRgb={startPeekingRgb}
@@ -2015,46 +2572,36 @@ export default function App() {
         activeOverlayKind={activeOverlayKind}
         overlapConflictIds={crossClassOverlaps.conflictIds}
         flyToRequest={flyToRequest}
+        activeReviewFeature={activeReviewFeature}
         focusTrigger={focusTrigger}
       />
       <ControlPanel
         activeTab={activeTab}
         collapsed={sidebarCollapsed}
         onToggleCollapse={setSidebarCollapsed}
+        tourEnabled={tourEnabled}
+        tourStep={tourStep}
+        tourTotal={E2E_TOUR_STEPS.length}
+        onToggleTour={handleToggleTour}
         showAnalysisInLabeling={showAnalysisInLabeling}
         onToggleShowAnalysisInLabeling={setShowAnalysisInLabeling}
         onClearAutoSeedLabels={handleClearAutoSeedLabels}
-        onTabChange={(nextTab) => {
-          setActiveTab(nextTab);
-          if (nextTab === "labeling") {
-            setShowWebLabels(true);
-            handleSelectS2Ref("false");
-            if (!trainStats && !trainStatsLoading) {
-              refreshTrainStats();
-            }
-            if (!drawTarget || drawTarget === "aoi") {
-              handleStartLabelDrawing(labelTool);
-            }
-          } else {
-            if (drawTarget === "label") setDrawTarget(null);
-            setDraftCoords([]);
-            setSelectedLabelId(null);
-            inspectSeqRef.current += 1;
-            setInspectLoading(false);
-            setInspectResult(null);
-            setS2RefKind("none");
-            setActiveOverlayKind("none");
-            stopPeekingRgb();
-          }
-        }}
+        onTabChange={handleTabSwitch}
         systemStatus={systemStatus}
+        wsRealtime={wsRealtime}
         modelMode={modelMode}
         onModelModeChange={setModelMode}
+        gridSizeM={gridSizeM}
+        onGridSizeMChange={setGridSizeM}
+        smoothContours={smoothContours}
+        onSmoothContoursChange={setSmoothContours}
         startDate={startDate}
         endDate={endDate}
         onStartDateChange={setStartDate}
         onEndDateChange={setEndDate}
         onAnalyze={handleAnalyze}
+        matchingCachedTask={matchingCachedTask}
+        onLoadCachedTask={handleLoadCachedTask}
         onCancelTask={handleCancelTask}
         isLoading={isLoading}
         progressPct={progressPct}
@@ -2064,6 +2611,9 @@ export default function App() {
         summaryStats={summaryStats}
         resultUrls={resultUrls}
         hasDensityData={Boolean(densityGeojson?.features?.length)}
+        hasGrassDensityData={Boolean(grassDensityGeojson?.features?.length)}
+        densityLayerTarget={densityLayerTarget}
+        onDensityLayerTargetChange={setDensityLayerTarget}
         onExportCsv={handleExportCsv}
         drawTarget={drawTarget}
         isDrawing={isDrawing}
@@ -2123,6 +2673,21 @@ export default function App() {
         retrainStatus={retrainStatus}
         isRetraining={Boolean(retrainJobId)}
         onTriggerRetrain={handleTriggerRetrain}
+        onTriggerFastManualTrain={handleTriggerFastManualTrain}
+        onNextActiveSuggestion={handleNextActiveSuggestion}
+        onFindClassHotspot={handleFindClassHotspot}
+        isLoadingSuggestions={isLoadingSuggestions}
+        onStartDisagreementReview={handleStartDisagreementReview}
+        isReviewingDisagreement={isReviewingDisagreement}
+        isLoadingDisagreement={isLoadingDisagreement}
+        disagreementQueue={disagreementQueue}
+        disagreementIdx={disagreementIdx}
+        onConfirmDisagreementClass={handleConfirmDisagreementClass}
+        onSkipDisagreement={handleSkipDisagreement}
+        onStopDisagreementReview={handleStopDisagreementReview}
+        blockStatsByClass={blockStatsByClass}
+        swipeCompareEnabled={swipeCompareEnabled}
+        onToggleSwipeCompare={() => setSwipeCompareEnabled((v) => !v)}
         onCancelRetrain={handleCancelRetrain}
         isRollingBack={isRollingBack}
         onRollbackModel={handleRollbackModel}
@@ -2142,6 +2707,10 @@ export default function App() {
         onSwitchSatellite={handleSwitchSatellite}
         s2RefKind={effectiveS2RefKind}
         rawS2RefKind={s2RefKind}
+        s2Season={s2Season}
+        onChangeS2Season={setS2Season}
+        s2Opacity={s2Opacity}
+        onChangeS2Opacity={setS2Opacity}
         isPeekingRgb={isPeekingRgb}
         onStartPeekRgb={startPeekingRgb}
         onStopPeekRgb={stopPeekingRgb}
@@ -2232,7 +2801,7 @@ export default function App() {
                   <li><strong>Phím H:</strong> Bật/tắt nhanh nhãn vẽ để soi từng pixel 10m nguyên bản.</li>
                   <li><strong>Giữ Space + Kéo (hoặc Chuột phải):</strong> Di chuyển bản đồ mọi lúc không mất công cụ đang vẽ.</li>
                   <li><strong>Cuộn / + / − / Mũi tên:</strong> Phóng to, thu nhỏ & trượt khung nhìn mượt mà.</li>
-                  <li><strong>Phím 1–7:</strong> Chọn nhanh lớp phủ (hoặc đổi lớp đa giác đang sửa).</li>
+                  <li><strong>Phím 1–4:</strong> Chọn nhanh 4 lớp phủ (hoặc đổi lớp đa giác đang sửa).</li>
                   <li><strong>Click lại đỉnh đầu / Space / Enter:</strong> Tự khép kín <strong>Đa giác</strong> hoặc chốt <strong>Đường</strong>.</li>
                   <li><strong>Z / Ctrl+Z / Delete / Esc:</strong> Hoàn tác / Xóa hình đang chọn / Tạm dừng vẽ.</li>
                   <li><strong>Nhân bản + Phím mũi tên:</strong> Sao chép vùng & dịch 10m (giữ Shift dịch 50m).</li>
@@ -2260,6 +2829,13 @@ export default function App() {
           </div>
         </div>
       )}
+      <GuidedTourOverlay
+        enabled={tourEnabled}
+        stepIdx={tourStep}
+        onStepChange={setTourStep}
+        onClose={() => setTourEnabled(false)}
+        onPrepareStep={handlePrepareTourStep}
+      />
     </div>
   );
 }

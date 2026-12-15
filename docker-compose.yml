@@ -42,6 +42,7 @@ services:
     ports:
       - "8001:8000"
     volumes:
+      - ./backend/app:/app/app
       - ./data:/app/data
       - ./secrets:/app/secrets:ro
     depends_on:
@@ -55,6 +56,7 @@ services:
       context: ./ai_worker
       dockerfile: Dockerfile
     container_name: tramchim_worker
+    shm_size: "2g"
     env_file:
       - .env
     environment:
@@ -64,6 +66,10 @@ services:
       MODEL_WEIGHTS_PATH: ${MODEL_WEIGHTS_PATH:-/app/data/models/unet_resnet34.pt}
       NVIDIA_VISIBLE_DEVICES: all
     volumes:
+      - ./ai_worker/worker:/app/worker
+      - ./ai_worker/training:/app/training
+      - ./ai_worker/labeling:/app/labeling
+      - ./ai_worker/tests:/app/tests
       - ./data:/app/data
       - ./secrets:/app/secrets:ro
     deploy:

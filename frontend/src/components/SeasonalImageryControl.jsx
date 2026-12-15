@@ -17,6 +17,8 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
     slots,
     colorMode,
     setColorMode,
+    srMode,
+    setSrMode,
     compareMode,
     setCompareMode,
     mix,
@@ -35,26 +37,86 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
   const slotB = slots.b;
   const isComparing = compareMode !== "single";
 
-  const renderSlotMeta = (slot, tag) => {
+  const noticeBase = {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    fontSize: 10.5,
+    lineHeight: 1.45,
+    padding: "4px 7px",
+    borderRadius: 5,
+    border: "1px solid transparent",
+  };
+
+  const renderSlotMeta = (slot, tag, slotId) => {
+    const label = periodLabel(slot.year, slot.period);
     if (slot.state === "loading") {
+      const pct = Math.max(5, Math.min(99, Number(slot.progressPct || 15)));
       return (
-        <span style={{ fontSize: 10, color: "#0369a1", fontWeight: 600 }}>
-          {tag}: Đang dựng ảnh GEE 10m...
-        </span>
+        <div
+          role="status"
+          aria-live="polite"
+          style={{ ...noticeBase, flexDirection: "column", gap: 4, background: "#e0f2fe", borderColor: "#7dd3fc", color: "#075985", fontWeight: 600 }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+            <span>⏳ <strong>{tag} — {label}</strong></span>
+            <span>{pct}%</span>
+          </div>
+          <div style={{ width: "100%", height: 5, background: "#bae6fd", borderRadius: 99, overflow: "hidden" }}>
+            <div style={{ width: `${pct}%`, height: "100%", background: "#0284c7", transition: "width 0.3s ease" }} />
+          </div>
+          <span style={{ fontSize: 10, color: "#0369a1" }}>
+            {slot.progressLabel || "Đang dựng/tải ảnh GEE…"}
+          </span>
+        </div>
       );
     }
     if (slot.state === "failed") {
       return (
-        <span style={{ fontSize: 10, color: "#b91c1c", fontWeight: 600 }}>
-          {tag}: {slot.error || "Chưa có dữ liệu"}
-        </span>
+        <div
+          role="alert"
+          style={{ ...noticeBase, background: "#fef2f2", borderColor: "#fecaca", color: "#991b1b", fontWeight: 600 }}
+        >
+          <span aria-hidden="true">⚠</span>
+          <span style={{ flex: 1 }}>
+            <strong>{tag} — {label}:</strong> {slot.error || "Chưa có dữ liệu ảnh cho kỳ này."}
+          </span>
+          <button
+            type="button"
+            title={`Thử lại ảnh ${label}`}
+            onClick={() => load(slotId, slot.year, slot.period, { sensorMode: slot.sensorMode })}
+            style={{
+              padding: "2px 8px",
+              fontSize: 10.5,
+              fontWeight: 700,
+              borderRadius: 4,
+              border: "1px solid #b91c1c",
+              background: "#fff",
+              color: "#b91c1c",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            ↻ Thử lại
+          </button>
+        </div>
       );
     }
     if (slot.meta) {
+      const secTxt = slot.loadMs != null ? `${(slot.loadMs / 1000).toFixed(2)}s` : "Cache";
+      const fastBadge = slot.fromCache || (slot.loadMs != null && slot.loadMs < 1500) ? "⚡ Tải nhanh" : "✓ Sẵn sàng";
       return (
-        <span style={{ fontSize: 10, color: "#166534", fontWeight: 600 }}>
-          {tag}: {slot.meta.sensor} · {slot.meta.scenes} cảnh · {slot.meta.valid_pct}%
-        </span>
+        <div
+          role="status"
+          aria-live="polite"
+          style={{ ...noticeBase, background: "#dcfce7", borderColor: "#86efac", color: "#166534", fontWeight: 600 }}
+        >
+          <span>
+            <strong>{fastBadge} ({secTxt}) · {tag} — {label}:</strong> {slot.meta.sensor} ·{" "}
+            {slot.meta.sr_applied ? "Siêu nét AI 2.5m" : "Nét 10m"} (v{slot.meta.render_ver || 11}) ·
+            hợp lệ {slot.meta.valid_pct}%
+          </span>
+        </div>
       );
     }
     return null;
@@ -62,6 +124,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
 
   return (
     <div
+      data-tour="map-imagery-controls"
       style={{
         display: "flex",
         flexDirection: "column",
@@ -74,7 +137,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
         <span style={{ fontSize: 11, fontWeight: 700, color: enabled ? "#166534" : "#334155" }}>
-          🛰 Ảnh 10m GEE (2016–2026)
+          🛰 Ảnh GEE 2.5m AI (2023–2026)
         </span>
         <div style={{ display: "flex", gap: 4 }}>
           {enabled ? (
@@ -101,7 +164,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
               <button
                 type="button"
                 onClick={close}
-                title="Tắt lớp ảnh GEE 10m để xem nền thường"
+                title="Tắt lớp ảnh GEE 2.5m để xem nền Vệ tinh"
                 style={{
                   padding: "2px 7px",
                   fontSize: 10.5,
@@ -120,7 +183,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
             <button
               type="button"
               onClick={activateDefault}
-              title="Bật ảnh vệ tinh 10m sắc nét theo từng năm & mùa trực tiếp từ Google Earth Engine"
+              title="Bật ảnh vệ tinh 2.5m AI sắc nét theo từng năm & mùa từ Google Earth Engine"
               style={{
                 padding: "2px 8px",
                 fontSize: 10.5,
@@ -132,7 +195,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
                 cursor: "pointer",
               }}
             >
-              Bật ảnh 10m
+              Bật ảnh 2.5m
             </button>
           )}
         </div>
@@ -145,7 +208,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
         )}
         <select
           aria-label="Chọn năm ảnh GEE Kỳ A"
-          title="Chọn năm 2016–2026 (tự tải & dựng ảnh 10m ngay)"
+          title="Chọn năm 2023–2026 (tự tải & dựng ảnh 10m ngay)"
           value={slotA.year}
           onChange={(e) => selectSlot("a", Number(e.target.value), slotA.period, slotA.sensorMode)}
           style={{
@@ -213,7 +276,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
 
       {enabled && (
         <>
-          {renderSlotMeta(slotA, "Kỳ A")}
+          {renderSlotMeta(slotA, "Kỳ A", "a")}
 
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
             {[
@@ -362,7 +425,7 @@ export const SeasonalImageryControl = memo(function SeasonalImageryControl({
                 </button>
               </div>
 
-              {renderSlotMeta(slotB, "Kỳ B")}
+              {renderSlotMeta(slotB, "Kỳ B", "b")}
 
               <div style={{ display: "flex", gap: 3, alignItems: "center", flexWrap: "wrap" }}>
                 {COMPARE_MODES.map((cm) => (

@@ -1,10 +1,12 @@
 import argparse
 import json
 import math
+import time
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+import rasterio
 import segmentation_models_pytorch as smp
 import torch
 import torch.nn as nn
@@ -13,6 +15,11 @@ from torchmetrics.classification import MulticlassF1Score, MulticlassJaccardInde
 from tqdm import tqdm
 
 from training.dataset import SentinelDataset, collect_paired_tiffs
+from training.spatial_split import (
+    IGNORE_INDEX,
+    build_split_masks,
+    compute_channel_stats,
+)
 
 # Enable cuDNN autotuner for fixed 256x256 spatial inputs on CUDA GPUs.
 torch.backends.cudnn.benchmark = True
@@ -32,14 +39,22 @@ class _NoAugmentSubset(Dataset):
         return base_ds.get_item(self.subset.indices[index], augment=False)
 
 
-def build_model(encoder_name: str = "resnet34", in_channels: int = 6, classes: int = 8) -> nn.Module:
-    """Build SMP U-Net for multispectral Sentinel-2 segmentation."""
-    return smp.Unet(
+def build_model(
+    encoder_name: str = "resnet34",
+    in_channels: int = 6,
+    classes: int = 8,
+    dropout_p: float = 0.2,
+) -> nn.Module:
+    """Build SMP U-Net (resnet34/resnet18/mobilenet_v2/efficientnet-b0) with optional Dropout2d regularization."""
+    model = smp.Unet(
         encoder_name=encoder_name,
         encoder_weights=None,
         in_channels=in_channels,
         classes=classes,
     )
+    if dropout_p > 0.0 and hasattr(model, "segmentation_head"):
+        model.segmentation_head = nn.Sequential(nn.Dropout2d(p=float(dropout_p)), model.segmentation_head)
+    return model
 
 
 TRAIN_CLASS_NAMES = {
@@ -52,13 +67,21 @@ TRAIN_CLASS_NAMES = {
     7: "Đê / Kênh / Công trình",
 }
 
+TRAIN_CLASS_NAMES_4 = {
+    1: "Rừng tràm",
+    2: "Cỏ ngập nước",
+    3: "Mặt nước",
+    4: "Đất trống / Đê kênh",
+}
+
 
 def analyze_mask_class_balance(
     masks: List,
     num_classes: int = 8,
     min_pixels_warn: int = 400,
 ) -> dict:
-    """Count labeled pixels across classes 1..7, detect rare/missing classes, and generate Vietnamese imbalance warnings."""
+    """Count labeled pixels across classes, detect rare/missing classes, and generate Vietnamese imbalance warnings."""
+    names_map = TRAIN_CLASS_NAMES_4 if num_classes == 5 else TRAIN_CLASS_NAMES
     hist = np.zeros(num_classes, dtype=np.int64)
     for msk in masks:
         arr = np.asarray(msk)
@@ -76,9 +99,9 @@ def analyze_mask_class_balance(
         cid for cid in range(1, num_classes)
         if counts[cid] == 0 or counts[cid] < min_pixels_warn or (total_labeled > 0 and shares[cid] < 2.0)
     ]
-    missing_names = [f"{cid}:{TRAIN_CLASS_NAMES.get(cid, cid)}" for cid in range(1, num_classes) if counts[cid] == 0]
+    missing_names = [f"{cid}:{names_map.get(cid, cid)}" for cid in range(1, num_classes) if counts[cid] == 0]
     low_names = [
-        f"{cid}:{TRAIN_CLASS_NAMES.get(cid, cid)} ({counts[cid]} px, {shares[cid]}%)"
+        f"{cid}:{names_map.get(cid, cid)} ({counts[cid]} px, {shares[cid]}%)"
         for cid in range(1, num_classes)
         if 0 < counts[cid] and cid in rare_classes
     ]
@@ -90,7 +113,7 @@ def analyze_mask_class_balance(
             f"Lệch mẫu lớp hiếm ({', '.join(low_names)}) — tự bật Class Weights + Oversampling patch hiếm."
         )
     return {
-        "class_pixels": {f"{cid}:{TRAIN_CLASS_NAMES.get(cid, cid)}": counts[cid] for cid in range(1, num_classes)},
+        "class_pixels": {f"{cid}:{names_map.get(cid, cid)}": counts[cid] for cid in range(1, num_classes)},
         "class_pixels_by_id": counts,
         "class_shares": {str(cid): shares[cid] for cid in range(1, num_classes)},
         "total_labeled_pixels": total_labeled,
@@ -129,27 +152,13 @@ def _compute_class_weights(
 
 
 def _build_combo_loss(class_weights: Optional[torch.Tensor] = None) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Build Focal + Tversky combo loss (gamma=2.0; alpha=0.3, beta=0.7) to defeat class imbalance."""
-    cw_list = [float(w) for w in class_weights.detach().cpu().tolist()] if class_weights is not None else None
-    try:
-        focal_loss = smp.losses.FocalLoss(
-            mode="multiclass",
-            gamma=2.0,
-            ignore_index=0,
-            class_weights=cw_list,
-        )
-    except TypeError:
-        focal_loss = smp.losses.FocalLoss(mode="multiclass", gamma=2.0, ignore_index=0)
-    tversky_loss = smp.losses.TverskyLoss(
-        mode="multiclass",
-        alpha=0.3,
-        beta=0.7,
-        ignore_index=0,
-    )
+    """Build Weighted CrossEntropy + Dice combo loss with IGNORE_INDEX=255."""
+    ce_loss = nn.CrossEntropyLoss(weight=class_weights, ignore_index=IGNORE_INDEX)
+    dice_loss = smp.losses.DiceLoss(mode="multiclass", ignore_index=IGNORE_INDEX)
 
     def combo_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         logits_fp32 = logits.float()
-        return focal_loss(logits_fp32, targets) + tversky_loss(logits_fp32, targets)
+        return ce_loss(logits_fp32, targets) + dice_loss(logits_fp32, targets)
 
     return combo_loss
 
@@ -174,7 +183,13 @@ def export_unet_to_onnx(
     else:
         encoder_name, in_channels, classes, state_dict = "resnet34", 6, 8, ckpt
 
-    model = build_model(encoder_name=encoder_name, in_channels=in_channels, classes=classes).to("cpu")
+    has_dropout = any(str(k).startswith("segmentation_head.1.") for k in state_dict)
+    model = build_model(
+        encoder_name=encoder_name,
+        in_channels=in_channels,
+        classes=classes,
+        dropout_p=0.2 if has_dropout else 0.0,
+    ).to("cpu")
     model.load_state_dict(state_dict)
     model.eval()
     dummy = torch.randn(1, in_channels, patch_size, patch_size, device="cpu")
@@ -234,7 +249,7 @@ def _step_optimizer_and_scheduler(
 
     optimizer.zero_grad(set_to_none=True)
     # Guard against stepping past total_steps - 1 (cosine overshoot / ValueError) or skipped overflow steps.
-    if step_succeeded and scheduler.last_epoch < scheduler.total_steps - 1:
+    if step_succeeded and scheduler is not None and scheduler.last_epoch < getattr(scheduler, "total_steps", 10**9) - 1:
         scheduler.step()
 
 
@@ -275,13 +290,15 @@ def _train_one_epoch(
         if should_stop is not None and should_stop():
             stopped = True
             break
-        if (y_batch != 0).sum().item() > 0:
+        if (y_batch != IGNORE_INDEX).sum().item() >= 32:
             x_batch = x_batch.to(device, non_blocking=use_cuda)
             y_batch = y_batch.to(device, non_blocking=use_cuda)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
                 logits = model(x_batch)
-                raw_loss = combo_loss(logits, y_batch)
-                loss = raw_loss / accum_steps
+            raw_loss = combo_loss(logits.float(), y_batch)
+            if not torch.isfinite(raw_loss):
+                raise RuntimeError(f"Non-finite loss detected at epoch {epoch} step {step_idx}: {raw_loss.item()}")
+            loss = raw_loss / accum_steps
 
             if use_scaler:
                 scaler.scale(loss).backward()
@@ -298,10 +315,16 @@ def _train_one_epoch(
             )
 
         if (step_idx % accum_steps == 0 or step_idx == total_batches) and has_pending_grads:
+            if use_scaler:
+                scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             _step_optimizer_and_scheduler(optimizer, scaler, scheduler, use_scaler)
             has_pending_grads = False
 
     if has_pending_grads and not stopped:
+        if use_scaler:
+            scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         _step_optimizer_and_scheduler(optimizer, scaler, scheduler, use_scaler)
 
     return train_loss / max(1, seen_samples), stopped
@@ -335,7 +358,7 @@ def _validate_one_epoch(
 
     with torch.inference_mode():
         for x_batch, y_batch in val_bar:
-            if (y_batch != 0).sum().item() == 0:
+            if ((y_batch >= 1) & (y_batch <= 7)).sum().item() == 0:
                 continue
             for v in torch.unique(y_batch).tolist():
                 if 1 <= int(v) <= 7:
@@ -442,24 +465,104 @@ def train_unet(
     early_stopping_patience: int = 5,
     on_epoch_end: Optional[Callable[[int, int, dict], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    fold: int = 0,
+    n_folds: int = 5,
+    block_size_m: float = 1000.0,
+    buffer_m: float = 250.0,
+    use_spatial_blocks: bool = True,
+    scheduler_type: str = "onecycle",
+    rare_classes_override: Optional[Sequence[int]] = None,
+    num_classes: int = 8,
 ) -> dict:
-    """Train U-Net with fused AdamW, OneCycleLR, AMP, rare-class oversampling, Best Checkpoint, and Early Stopping."""
+    """Train U-Net with spatial block splitting, train-only normalization, Weighted CE + Dice (IGNORE=255)."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_cuda = device == "cuda"
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
     accum_steps = max(1, int(accum_steps))
-    dataset = SentinelDataset(
-        image_paths=image_paths,
-        mask_paths=mask_paths,
-        patch_size=patch_size,
-        stride=stride,
-        augment=True,
-    )
+
+    spatial_split_meta: Optional[dict] = None
+    used_spatial_block_masks = False
+    train_masks_override: List[np.ndarray] = []
+    val_masks_override: List[np.ndarray] = []
+
+    if use_spatial_blocks:
+        for img_p, msk_p in zip(image_paths, mask_paths):
+            with rasterio.open(img_p) as src, rasterio.open(msk_p) as msrc:
+                if src.height <= patch_size and src.width <= patch_size:
+                    continue
+                raw_m = msrc.read(1).astype(np.uint8)
+                raw_m = np.where((raw_m >= 1) & (raw_m < num_classes), raw_m, np.uint8(IGNORE_INDEX))
+                tr_m, va_m, _, meta_i = build_split_masks(
+                    raw_m,
+                    transform=src.transform,
+                    fold=fold,
+                    n_folds=n_folds,
+                    block_size_m=block_size_m,
+                    buffer_m=buffer_m,
+                )
+                train_masks_override.append(tr_m)
+                val_masks_override.append(va_m)
+                spatial_split_meta = meta_i
+
+        total_tr_px = sum(int(((m >= 1) & (m < num_classes)).sum()) for m in train_masks_override)
+        total_va_px = sum(int(((m >= 1) & (m < num_classes)).sum()) for m in val_masks_override)
+        used_spatial_block_masks = total_tr_px > 0 and total_va_px > 0
+
+    if used_spatial_block_masks:
+        train_base = SentinelDataset(
+            image_paths=image_paths,
+            mask_paths=mask_paths,
+            patch_size=patch_size,
+            stride=stride,
+            augment=True,
+            mask_overrides=train_masks_override,
+        )
+        val_base = SentinelDataset(
+            image_paths=image_paths,
+            mask_paths=mask_paths,
+            patch_size=patch_size,
+            stride=stride,
+            augment=False,
+            mask_overrides=val_masks_override,
+        )
+        channel_mean, channel_std = compute_channel_stats(train_base.images, train_base.masks, ignore_index=IGNORE_INDEX)
+        train_base.channel_mean = channel_mean
+        train_base.channel_std = channel_std
+        val_base.channel_mean = channel_mean
+        val_base.channel_std = channel_std
+        dataset = train_base
+        train_ds = Subset(train_base, list(range(len(train_base))))
+        val_ds = _NoAugmentSubset(Subset(val_base, list(range(len(val_base)))))
+    else:
+        dataset = SentinelDataset(
+            image_paths=image_paths,
+            mask_paths=mask_paths,
+            patch_size=patch_size,
+            stride=stride,
+            augment=True,
+        )
+        if len(dataset) == 0:
+            raise ValueError("No training patches generated from provided images/masks.")
+        train_ds, val_ds = _split_train_val_indices(image_paths, dataset)
+        train_img_ids = sorted({dataset.coords[i][0] for i in getattr(train_ds, "indices", range(len(dataset)))})
+        if not train_img_ids:
+            train_img_ids = list(range(len(dataset.images)))
+        channel_mean, channel_std = compute_channel_stats(
+            [dataset.images[i] for i in train_img_ids],
+            [dataset.masks[i] for i in train_img_ids],
+            ignore_index=IGNORE_INDEX,
+        )
+        dataset.channel_mean = channel_mean
+        dataset.channel_std = channel_std
+
     if len(dataset) == 0:
         raise ValueError("No training patches generated from provided images/masks.")
 
-    balance_info = analyze_mask_class_balance(dataset.masks, num_classes=8)
+    balance_info = analyze_mask_class_balance(dataset.masks, num_classes=num_classes)
     rare_set = {c for c in balance_info["rare_classes"] if balance_info["class_pixels_by_id"].get(c, 0) > 0}
-    train_ds, val_ds = _split_train_val_indices(image_paths, dataset)
+    if rare_classes_override:
+        rare_set |= {int(c) for c in rare_classes_override if balance_info["class_pixels_by_id"].get(int(c), 0) > 0}
 
     sampler = None
     oversampled_patches = 0
@@ -488,6 +591,7 @@ def train_unet(
         sampler=sampler,
         num_workers=num_workers,
         pin_memory=use_cuda,
+        persistent_workers=(num_workers > 0),
     )
     val_loader = DataLoader(
         val_ds,
@@ -495,10 +599,11 @@ def train_unet(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=use_cuda,
+        persistent_workers=(num_workers > 0),
     )
 
     amp_dtype = _select_amp_dtype(encoder_name, device, amp_mode)
-    model = build_model(encoder_name=encoder_name, in_channels=6, classes=8).to(device)
+    model = build_model(encoder_name=encoder_name, in_channels=6, classes=num_classes).to(device)
     warm_started = False
     if init_weights_path and Path(init_weights_path).is_file():
         try:
@@ -514,7 +619,7 @@ def train_unet(
     use_scaler = amp_dtype == torch.float16
     class_weights = _compute_class_weights(
         dataset,
-        num_classes=8,
+        num_classes=num_classes,
         class_counts=balance_info["class_pixels_by_id"],
     ).to(device)
     combo_loss = _build_combo_loss(class_weights=class_weights)
@@ -526,16 +631,25 @@ def train_unet(
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     steps_per_epoch = max(1, math.ceil(len(train_loader) / accum_steps))
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=lr,
-        steps_per_epoch=steps_per_epoch,
-        epochs=epochs,
-    )
+    if scheduler_type == "cosine":
+        batch_scheduler = None
+        epoch_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, epochs),
+            eta_min=lr * 0.01,
+        )
+    else:
+        batch_scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=lr,
+            steps_per_epoch=steps_per_epoch,
+            epochs=epochs,
+        )
+        epoch_scheduler = None
 
-    f1_metric = MulticlassF1Score(num_classes=8, average="macro", ignore_index=0).to(device)
-    iou_metric = MulticlassJaccardIndex(num_classes=8, average="macro", ignore_index=0).to(device)
-    per_class_iou_metric = MulticlassJaccardIndex(num_classes=8, average=None, ignore_index=0).to(device)
+    f1_metric = MulticlassF1Score(num_classes=num_classes, average="macro", ignore_index=IGNORE_INDEX).to(device)
+    iou_metric = MulticlassJaccardIndex(num_classes=num_classes, average="macro", ignore_index=IGNORE_INDEX).to(device)
+    per_class_iou_metric = MulticlassJaccardIndex(num_classes=num_classes, average=None, ignore_index=IGNORE_INDEX).to(device)
 
     out_path = Path(out_weights)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -558,7 +672,7 @@ def train_unet(
             combo_loss=combo_loss,
             optimizer=optimizer,
             scaler=scaler,
-            scheduler=scheduler,
+            scheduler=batch_scheduler,
             device=device,
             use_amp=use_amp,
             use_scaler=use_scaler,
@@ -570,10 +684,13 @@ def train_unet(
         )
         if use_cuda:
             torch.cuda.empty_cache()
+            time.sleep(0.5)
 
         if step_stopped:
             stopped_early = True
             break
+        if epoch_scheduler is not None:
+            epoch_scheduler.step()
 
         val_loss, val_f1, val_iou = _validate_one_epoch(
             model=model,
@@ -602,7 +719,13 @@ def train_unet(
                     "model_state_dict": model.state_dict(),
                     "encoder_name": encoder_name,
                     "in_channels": 6,
-                    "classes": 8,
+                    "classes": num_classes,
+                    "ignore_index": IGNORE_INDEX,
+                    "channel_mean": channel_mean,
+                    "channel_std": channel_std,
+                    "fold": fold,
+                    "n_folds": n_folds,
+                    "spatial_split_meta": spatial_split_meta,
                     "best_val_miou": round(best_iou, 4),
                     "best_epoch": best_epoch,
                     "per_class_iou": best_per_class_iou,
@@ -645,6 +768,7 @@ def train_unet(
 
         if use_cuda:
             torch.cuda.empty_cache()
+            time.sleep(0.5)
 
         if should_stop is not None and should_stop():
             stopped_early = True
@@ -661,9 +785,43 @@ def train_unet(
     if export_onnx_path and out_path.is_file():
         exported_onnx = export_unet_to_onnx(str(out_path), onnx_out_path=export_onnx_path, patch_size=patch_size)
 
+    temperature_info = {"temperature": 1.0, "nll_before": 0.0, "nll_after": 0.0}
+    if out_path.is_file() and len(val_loader) > 0:
+        try:
+            from training.eval import fit_temperature_scaling, save_temperature_to_model
+
+            ckpt_best = torch.load(str(out_path), map_location=device, weights_only=False)
+            if isinstance(ckpt_best, dict) and "model_state_dict" in ckpt_best:
+                model.load_state_dict(ckpt_best["model_state_dict"])
+            model.eval()
+            val_logits_list, val_targets_list = [], []
+            with torch.inference_mode():
+                for xb, yb in val_loader:
+                    if ((yb >= 1) & (yb <= 7)).sum().item() == 0:
+                        continue
+                    xb = xb.to(device, non_blocking=use_cuda)
+                    val_logits_list.append(model(xb).detach().cpu().numpy())
+                    val_targets_list.append(yb.numpy())
+            if val_logits_list:
+                temperature_info = fit_temperature_scaling(
+                    np.concatenate(val_logits_list, axis=0),
+                    np.concatenate(val_targets_list, axis=0),
+                    ignore_index=IGNORE_INDEX,
+                )
+                save_temperature_to_model(str(out_path), temperature_info["temperature"])
+        except Exception:
+            pass
+
     summary = {
         "encoder": encoder_name,
-        "loss": "Focal(gamma=2.0)+Tversky(alpha=0.3,beta=0.7)",
+        "loss": "WeightedCE+Dice(ignore=255)",
+        "ignore_index": IGNORE_INDEX,
+        "fold": fold,
+        "n_folds": n_folds,
+        "used_spatial_block_masks": used_spatial_block_masks,
+        "spatial_split_meta": spatial_split_meta,
+        "channel_mean": channel_mean,
+        "channel_std": channel_std,
         "warm_started": warm_started,
         "stopped_early": stopped_early,
         "early_stopped_patience": early_stopped_patience,
@@ -676,13 +834,15 @@ def train_unet(
         "precision": str(amp_dtype).replace("torch.", "") if amp_dtype else "float32",
         "fused_optimizer": use_cuda,
         "pin_memory": use_cuda,
-        "scheduler": "OneCycleLR",
+        "scheduler": "CosineAnnealingLR" if scheduler_type == "cosine" else "OneCycleLR",
         "batch_size": batch_size,
         "accum_steps": accum_steps,
         "epochs": epochs,
         "completed_epochs": len(history),
         "patches": len(dataset),
         "best_val_miou": round(max(0.0, best_iou), 4),
+        "temperature": temperature_info["temperature"],
+        "temperature_nll": temperature_info,
         "weights_path": str(out_path),
         "onnx_path": exported_onnx,
         "history": history,
@@ -698,7 +858,7 @@ def main():
     parser.add_argument("--mask", help="Single training mask GeoTIFF path")
     parser.add_argument("--images-dir", help="Directory of training GeoTIFFs")
     parser.add_argument("--masks-dir", help="Directory of mask GeoTIFFs")
-    parser.add_argument("--encoder", default="resnet34", choices=["resnet34", "efficientnet-b0"])
+    parser.add_argument("--encoder", default="resnet34", choices=["resnet34", "resnet18", "mobilenet_v2", "efficientnet-b0"])
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--accum-steps", type=int, default=4)
@@ -712,6 +872,10 @@ def main():
         default="/app/data/models/unet_resnet34.pt",
     )
     parser.add_argument("--export-onnx", default=None)
+    parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--n-folds", type=int, default=5)
+    parser.add_argument("--block-size-m", type=float, default=1000.0)
+    parser.add_argument("--buffer-m", type=float, default=250.0)
     args = parser.parse_args()
 
     if args.image and args.mask:
@@ -733,6 +897,10 @@ def main():
         lr=args.lr,
         num_workers=args.num_workers,
         export_onnx_path=args.export_onnx,
+        fold=args.fold,
+        n_folds=args.n_folds,
+        block_size_m=args.block_size_m,
+        buffer_m=args.buffer_m,
     )
     print(json.dumps(summary, indent=2))
 

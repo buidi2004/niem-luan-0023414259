@@ -5,6 +5,10 @@ import { computeLineBufferRing, findClosestLabelFeature, getEffectiveLabelColor,
 import { useMiniQgisPointer } from "./useMiniQgisPointer";
 
 const TILE_SIZE = 256;
+// Seasonal/reference overlays are single <img> elements the size of the park extent:
+// at zoom 18 that box is ~26k px wide, beyond the browser ~16k raster cap, so Chrome
+// downscales then stretches it (vertical smearing). Zoom 17 keeps the box (~13k px) under the cap.
+const FALLBACK_MAX_ZOOM = 17;
 
 function lngToWorldX(lng, zoom) {
   return ((lng + 180) / 360) * TILE_SIZE * Math.pow(2, zoom);
@@ -112,7 +116,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  const zoom = viewState.zoom ?? 12;
+  const zoom = Math.min(viewState.zoom ?? 12, FALLBACK_MAX_ZOOM);
   const centerWX = lngToWorldX(viewState.longitude ?? 105.55, zoom);
   const centerWY = latToWorldY(viewState.latitude ?? 10.71, zoom);
   const originX = centerWX - size.width / 2;
@@ -169,7 +173,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
       const rect = el.getBoundingClientRect();
       onViewStateChange((prev) => {
         const curZ = prev.zoom ?? 12;
-        const nextZ = Math.max(5, Math.min(19, Number((curZ + deltaZ).toFixed(2))));
+        const nextZ = Math.max(5, Math.min(FALLBACK_MAX_ZOOM, Number((curZ + deltaZ).toFixed(2))));
         if (nextZ === curZ) return prev;
         const cWX = lngToWorldX(prev.longitude ?? 105.55, curZ);
         const cWY = latToWorldY(prev.latitude ?? 10.71, curZ);
@@ -341,7 +345,11 @@ const Fallback2DMap = memo(function Fallback2DMap({
   }, [basemapCfg, zoom, originX, originY, size.width, size.height]);
 
   const canvasDpr = typeof window !== "undefined" ? Math.min(2, Math.max(window.devicePixelRatio || 1, 2)) : 2;
-  const s2ImageRendering = zoom >= 15.2 ? "pixelated" : "auto";
+  // 10 m source pixels: pixelated rendering at deep zoom looks like huge blocks, and a CSS
+  // filter would defeat it anyway, so always let the browser interpolate smoothly.
+  const s2ImageRendering = "auto";
+  // Smooth resampling no longer conflicts with CSS filters, so enhancement can stay on at
+  // every zoom level (it only sharpens perception of the interpolated image).
   const s2Filter = s2SharpEnhance
     ? s2RefKind === "rgb"
       ? "contrast(1.14) saturate(1.16)"
@@ -457,10 +465,18 @@ const Fallback2DMap = memo(function Fallback2DMap({
       });
     };
 
-    const aoiRing = aoiFeature?.geometry?.coordinates?.[0];
-    if (aoiRing) {
-      drawRing(aoiRing);
-      ctx.closePath();
+    const aoiCoords = aoiFeature?.geometry?.coordinates;
+    const aoiRings =
+      aoiFeature?.geometry?.type === "MultiPolygon"
+        ? (aoiCoords || []).map((poly) => poly?.[0]).filter(Boolean)
+        : aoiCoords?.[0]
+          ? [aoiCoords[0]]
+          : [];
+    if (aoiRings.length) {
+      aoiRings.forEach((ring) => {
+        drawRing(ring);
+        ctx.closePath();
+      });
       ctx.save();
       ctx.fillStyle = "rgba(46, 125, 50, 0.08)";
       ctx.fill();
@@ -718,6 +734,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: t.top,
               width: t.width,
               height: t.height,
+              maxWidth: "none",
               imageRendering: basemapOverZoom ? "pixelated" : "auto",
               pointerEvents: "none",
             }}
@@ -735,6 +752,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: seasonalRectA.top,
               width: seasonalRectA.width,
               height: seasonalRectA.height,
+              maxWidth: "none",
               opacity: seasonal.layerA.opacity,
               imageRendering: s2ImageRendering,
               filter: seasonalFilter,
@@ -763,6 +781,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
                   top: seasonalRectB.top,
                   width: seasonalRectB.width,
                   height: seasonalRectB.height,
+                  maxWidth: "none",
                   opacity: 1,
                   imageRendering: s2ImageRendering,
                   filter: seasonalFilter,
@@ -782,6 +801,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
                 top: seasonalRectB.top,
                 width: seasonalRectB.width,
                 height: seasonalRectB.height,
+                  maxWidth: "none",
                 opacity: seasonal.layerB.opacity,
                 imageRendering: s2ImageRendering,
                 filter: seasonalFilter,
@@ -802,6 +822,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: s2RefRect.top,
               width: s2RefRect.width,
               height: s2RefRect.height,
+              maxWidth: "none",
               opacity: s2RefKind === "false" ? 1 : 0,
               imageRendering: s2ImageRendering,
               filter: s2RefKind === "false" ? s2Filter : undefined,
@@ -821,6 +842,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: s2RefRect.top,
               width: s2RefRect.width,
               height: s2RefRect.height,
+              maxWidth: "none",
               opacity: s2RefKind === "rgb" ? 1 : 0,
               imageRendering: s2ImageRendering,
               filter: s2RefKind === "rgb" ? s2Filter : undefined,
@@ -840,6 +862,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: activeOverlayRect.top,
               width: activeOverlayRect.width,
               height: activeOverlayRect.height,
+              maxWidth: "none",
               opacity: 0.72,
               imageRendering: s2ImageRendering,
               pointerEvents: "none",
@@ -858,6 +881,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
               top: previewRect.top,
               width: previewRect.width,
               height: previewRect.height,
+              maxWidth: "none",
               opacity,
               imageRendering: s2ImageRendering,
               pointerEvents: "none",
@@ -918,7 +942,7 @@ const Fallback2DMap = memo(function Fallback2DMap({
             e.stopPropagation();
             onViewStateChange((prev) => ({
               ...prev,
-              zoom: Math.min(19, (prev.zoom ?? 12) + 1),
+              zoom: Math.min(FALLBACK_MAX_ZOOM, (prev.zoom ?? 12) + 1),
             }));
           }}
           style={{ width: 30, height: 30, border: "none", borderBottom: "1px solid #eee", background: "#fff", cursor: "pointer", fontWeight: 700 }}
