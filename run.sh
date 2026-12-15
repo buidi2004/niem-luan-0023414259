@@ -78,7 +78,7 @@ cmd_up() {
   echo -e "${BOLD}Truy cập ngay:${NC}"
   echo -e "  • WebGIS & Mini QGIS : ${GREEN}${WEBGIS_URL}${NC}"
   echo -e "  • FastAPI Swagger    : ${CYAN}${API_URL}/docs${NC}"
-  echo -e "  • Hướng dẫn nhanh    : ${ROOT_DIR}/HUONG_DAN_HUAN_LUYEN.md"
+  echo -e "  • Hướng dẫn nhanh    : ${ROOT_DIR}/README.md"
 }
 
 cmd_down() {

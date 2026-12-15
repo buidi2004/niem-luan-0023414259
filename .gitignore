@@ -32,3 +32,8 @@ logs/
 secrets/
 *.backup
 opencode.json
+.playwright-mcp/
+.pytest_cache/
+graphify-out/
+ket_qua_phan_tich/
+.github/modernize/

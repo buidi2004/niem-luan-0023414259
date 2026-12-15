@@ -859,36 +859,23 @@ def export_subzone_and_grass_stats() -> None:
     with rasterio.open(ROOT_DIR / "data" / "outputs" / "final_ready" / "tramchim_2025_classification_4class.tif") as ds:
         tr, h, w = ds.transform, ds.height, ds.width
 
-    west_m = rasterize([(aoi_parts.geometry.iloc[0], 1)], out_shape=(h, w), transform=tr, fill=0, dtype="uint8", all_touched=True) > 0
-    east_m = rasterize([(aoi_parts.geometry.iloc[1], 1)], out_shape=(h, w), transform=tr, fill=0, dtype="uint8", all_touched=True) > 0
+    west_geom = aoi_parts.geometry.iloc[0]
+    east_geom = aoi_parts.geometry.iloc[1]
+    west_m = rasterize([(west_geom, 1)], out_shape=(h, w), transform=tr, fill=0, dtype="uint8", all_touched=True) > 0
+    east_m = rasterize([(east_geom, 1)], out_shape=(h, w), transform=tr, fill=0, dtype="uint8", all_touched=True) > 0
     assert int((west_m & east_m).sum()) == 0, "West and east masks overlap"
 
     subzones = []
+    grass_50m = []
     for yr in (2023, 2024, 2025, 2026):
         pred = np.load(ROOT_DIR / "data" / "outputs" / "anchor_2026" / f"pred_{yr}_stabilized.npy")
         assert int(((west_m | east_m) & (pred > 0)).sum()) == int((pred > 0).sum()), f"Missing AOI pixels in {yr}"
-        for zone_id, zone_name, zm in (
-            ("west", "Khối Tây (A1, A3, A4, A5)", west_m),
-            ("east", "Khối Đông (Phân khu A2)", east_m),
-        ):
-            m = (pred > 0) & zm
-            c1, c2, c3, c4 = [round(int(((pred == c) & m).sum()) * 0.01, 2) for c in (1, 2, 3, 4)]
-            tot = round(c1 + c2 + c3 + c4, 2)
-            subzones.append({
-                "year": yr,
-                "zone_id": zone_id,
-                "zone_name": zone_name,
-                "melaleuca_ha": c1,
-                "melaleuca_pct": round(100.0 * c1 / max(tot, 1e-6), 2),
-                "grass_ha": c2,
-                "water_ha": c3,
-                "bare_dike_ha": c4,
-                "total_ha": tot,
-            })
 
-    grass_50m = []
-    for yr in (2023, 2024, 2025, 2026):
-        gg = gpd.read_file(ROOT_DIR / "data" / "outputs" / "final_ready" / f"tramchim_{yr}_grass_density_50m.geojson")
+        gg = gpd.read_file(ROOT_DIR / "data" / "outputs" / "final_ready" / f"tramchim_{yr}_grass_density_50m.geojson").to_crs("EPSG:32648")
+        mg = gpd.read_file(ROOT_DIR / "data" / "outputs" / "final_ready" / f"tramchim_{yr}_melaleuca_density_50m.geojson").to_crs("EPSG:32648")
+        gg_is_west = gg.geometry.centroid.distance(west_geom) <= gg.geometry.centroid.distance(east_geom)
+        mg_is_west = mg.geometry.centroid.distance(west_geom) <= mg.geometry.centroid.distance(east_geom)
+
         vc = gg["grass_density_class"].value_counts().to_dict()
         grass_50m.append({
             "year": yr,
@@ -899,6 +886,31 @@ def export_subzone_and_grass_stats() -> None:
             "rat_cao": int(vc.get("Rất cao", 0)),
             "mean_pct": round(float(gg["wetland_grass_pct"].mean()), 2),
         })
+
+        for zone_id, zone_name, zm, g_mask, m_mask in (
+            ("west", "Khối Tây (A1, A3, A4, A5)", west_m, gg_is_west, mg_is_west),
+            ("east", "Khối Đông (Phân khu A2)", east_m, ~gg_is_west, ~mg_is_west),
+        ):
+            m = (pred > 0) & zm
+            c1, c2, c3, c4 = [round(int(((pred == c) & m).sum()) * 0.01, 2) for c in (1, 2, 3, 4)]
+            tot = round(c1 + c2 + c3 + c4, 2)
+            g_sub = gg.loc[g_mask, "wetland_grass_pct"]
+            m_sub = mg.loc[m_mask, "melaleuca_pct"]
+            subzones.append({
+                "year": yr,
+                "zone_id": zone_id,
+                "zone_name": zone_name,
+                "melaleuca_ha": c1,
+                "melaleuca_pct": round(100.0 * c1 / max(tot, 1e-6), 2),
+                "grass_ha": c2,
+                "water_ha": c3,
+                "bare_dike_ha": c4,
+                "total_ha": tot,
+                "grass_cells_50m": int(len(g_sub)),
+                "grass_mean_density_pct": round(float(g_sub.mean()), 2) if len(g_sub) else 0.0,
+                "melaleuca_cells_50m": int(len(m_sub)),
+                "melaleuca_mean_density_pct": round(float(m_sub.mean()), 2) if len(m_sub) else 0.0,
+            })
 
     m100 = gpd.read_file(ROOT_DIR / "data" / "outputs" / "final_ready" / "tramchim_2025_melaleuca_density_100m.geojson")
     g100 = gpd.read_file(ROOT_DIR / "data" / "outputs" / "final_ready" / "tramchim_2025_grass_density_100m.geojson")

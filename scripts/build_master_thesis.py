@@ -992,6 +992,7 @@ def build_thesis_package(
   | **Tổng diện tích rừng** | `14.971.553 ha` | `~221.000 ha` | **`{r25['melaleuca_ha']} ha`** |
   | **Rừng tự nhiên / Rừng trồng** | `10.079.366 ha` / `4.892.187 ha` | — | — |
   | **Tỷ lệ che phủ rừng** | **`42,03%`** | — | **`{cov25}%`** *(chênh `{cov25 - 42.03:+.2f}` điểm %)* |
+- **Lưu ý phương pháp đối chiếu QĐ 1106/QĐ-BNNMT:** Tỷ lệ `42,03%` toàn quốc chỉ tính phần diện tích đạt chuẩn thành rừng (`13.924.835 ha` / `14.971.553 ha`), còn Lớp 1 `Rừng tràm` trên ảnh 10 m của đề tài gồm cả tràm tán kín (`1A`) lẫn tràm non/tràm thưa (`1B`), nên `39,90%` (`{cov25}%`) là đối chiếu sinh thái gần đúng.
 - **Kiểm chứng liên năm ESA WorldCover:** `2020 OA = {te.get('2020', {}).get('overall_agreement', 'N/A')}`, `2021 OA = {te.get('2021', {}).get('overall_agreement', 'N/A')}`.
 - **Bảng & Biểu đồ:** `tables/table_anchor2026_series.tex`, `tables/table_vn2025_qd1106_comparison.tex`, `figures/fig_anchor2026_series_600dpi.png`.
 """

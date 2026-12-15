@@ -372,12 +372,21 @@ class PageTracker:
                 max_lines = max(max_lines, math.ceil(len(str(val)) / cpl))
             est_row_pts.append(max_lines * 16.0 + 10.0)
         tot_h = 30.0 + sum(est_row_pts) + 12.0
-        if self.active and not self.is_end_matter and self.y_pt > 0.0 and self.y_pt + min(tot_h, 240.0) > self.PAGE_H_PT:
-            self.page_no += 1
-            self.y_pt = 0.0
-        if cap_key:
+        hdr_pt = est_row_pts[0] if est_row_pts else 26.0
+        if self.active and not self.is_end_matter:
+            if self.y_pt > 0.0 and self.y_pt + min(tot_h, 240.0) > self.PAGE_H_PT:
+                self.page_no += 1
+                self.y_pt = 0.0
+            if cap_key:
+                self.pages[cap_key] = self.current_label()
+            if self.y_pt > 0.0 and self.y_pt + tot_h > self.PAGE_H_PT and tot_h > 420.0:
+                rem = (self.y_pt + tot_h) - self.PAGE_H_PT + hdr_pt
+                self.page_no += 1
+                self.y_pt = min(self.PAGE_H_PT, rem)
+            else:
+                self._consume(tot_h)
+        elif cap_key:
             self.pages[cap_key] = self.current_label()
-        self._consume(tot_h)
 
     def add_figure_height(self, img_path: Path, width_cm: float, cap_text: str, fig_key: Optional[str] = None) -> None:
         with Image.open(img_path) as im:
@@ -515,6 +524,58 @@ def _add_table(
     _set_para_spacing(sp, line_spacing=1.15, after_pt=4.0)
 
 
+def _prepare_word_image(
+    img_path: Path,
+    width_cm: float,
+    media_dir: Optional[Path] = None,
+    target_ppi: int = 220,
+) -> Path:
+    if media_dir is None:
+        return img_path
+    media_dir.mkdir(parents=True, exist_ok=True)
+    target_w = max(400, int(round((width_cm / 2.54) * target_ppi)))
+    stem = img_path.stem
+    use_jpeg = stem.startswith(("fig_season_card_", "ui_", "fig_map_", "fig_ch1_multisensor"))
+    ext = ".jpg" if use_jpeg else ".png"
+    out_img = media_dir / f"{stem}_{target_ppi}ppi{ext}"
+    if out_img.is_file():
+        return out_img
+
+    with Image.open(img_path) as im:
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            im_rgb = bg
+        elif im.mode != "RGB":
+            im_rgb = im.convert("RGB")
+        else:
+            im_rgb = im.copy()
+
+    if im_rgb.width > target_w:
+        new_h = max(1, int(round(im_rgb.height * (target_w / im_rgb.width))))
+        im_rgb = im_rgb.resize((target_w, new_h), Image.Resampling.LANCZOS)
+
+    if use_jpeg:
+        im_rgb.save(
+            out_img,
+            format="JPEG",
+            quality=90,
+            subsampling=0,
+            optimize=True,
+            dpi=(target_ppi, target_ppi),
+        )
+    else:
+        im_rgb.save(
+            out_img,
+            format="PNG",
+            optimize=True,
+            compress_level=9,
+            dpi=(target_ppi, target_ppi),
+        )
+    return out_img
+
+
 def _add_figure(
     doc: Document,
     img_path: Path,
@@ -523,16 +584,18 @@ def _add_figure(
     bookmark: Optional[Tuple[str, int]] = None,
     tracker: Optional[PageTracker] = None,
     tracker_key: Optional[str] = None,
+    media_dir: Optional[Path] = None,
 ) -> None:
     if not img_path.is_file():
         raise FileNotFoundError(f"Missing figure file: {img_path}")
     if tracker is not None:
         tracker.add_figure_height(img_path, width_cm, caption, fig_key=tracker_key)
+    embed_path = _prepare_word_image(img_path, width_cm, media_dir=media_dir, target_ppi=220)
     p_img = doc.add_paragraph()
     p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _set_para_spacing(p_img, line_spacing=1.15, after_pt=4.0, before_pt=6.0)
     p_img.paragraph_format.keep_with_next = True
-    p_img.add_run().add_picture(str(img_path), width=Cm(width_cm))
+    p_img.add_run().add_picture(str(embed_path), width=Cm(width_cm))
     p_cap = doc.add_paragraph()
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _set_para_spacing(p_cap, line_spacing=1.3, after_pt=8.0)
@@ -583,7 +646,7 @@ def _build_cover_block(
 
     _add_p(
         doc,
-        "23414259 – BÙI VĂN DĨ",
+        "0023414259 – BÙI VĂN DĨ",
         size_pt=16.0,
         bold=False,
         align=WD_ALIGN_PARAGRAPH.CENTER,
@@ -708,6 +771,8 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
     figs_dir = ROOT_DIR / "data" / "outputs" / "thesis_package" / "figures"
     cover_frame_1 = assets_dir / "dthu_cover_frame_1.png"
     cover_frame_2 = assets_dir / "dthu_cover_frame_2.png"
+    media_td_ctx = tempfile.TemporaryDirectory()
+    media_dir = Path(media_td_ctx.name)
 
     doc = Document()
     _enable_update_fields(doc)
@@ -740,6 +805,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
             bookmark=(f"bm_fig_{fig_num}", 200 + fig_num),
             tracker=tracker,
             tracker_key=f"FIG::{cap}",
+            media_dir=media_dir,
         )
 
     def _reg_tbl(tbl_num: int, title: str, headers: List[str], rows: List[List[Any]], widths: List[float], center_cols: Optional[set] = None) -> None:
@@ -983,12 +1049,12 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
 
     _add_heading_14(doc, "3. Mục tiêu của đề tài", bookmark=(toc_bm_map["3. Mục tiêu của đề tài"], 4), tracker=tracker, toc_key="3. Mục tiêu của đề tài")
     _add_bullet(doc, "Xây dựng đường ống dữ liệu đa cảm biến giai đoạn 2023–2026: ", "tự động lọc mây Sentinel-2 L2A [22] bằng Cloud Score+ [24], lấp khuyết mây theo trình tự mùa cùng năm có lưu mặt nạ hợp lệ gốc, kết hợp Radar Sentinel-1 SAR [23] (lọc đốm Refined Lee 3×3 [10; 165]) và lượng mưa CHIRPS [4; 1] trên hệ tọa độ phẳng EPSG:32648.", tracker=tracker)
-    _add_bullet(doc, "Chuẩn hóa mô hình 4 lớp và đánh giá đồng thời mật độ Rừng tràm lẫn Cỏ ngập nước: ", "phân tách Rừng tràm (gồm tràm tán kín 1A và tràm non/thưa 1B), Cỏ ngập nước, Mặt nước và Đất trống / Đê kênh với Macro-F1 kiểm định không gian >= 0,90; tính mật độ lai Sub-pixel cho cả Rừng tràm (`density.geojson`) và Cỏ ngập nước (`grass_density.geojson`) ở độ phân giải lưới 50×50 m và 100×100 m.", tracker=tracker)
+    _add_bullet(doc, "Chuẩn hóa mô hình 4 lớp và đánh giá đồng thời mật độ Rừng tràm lẫn Cỏ ngập nước: ", "phân tách Rừng tràm (gồm tràm tán kín 1A và tràm non/thưa 1B), Cỏ ngập nước, Mặt nước và Đất trống / Đê kênh với mức đồng thuận Macro-F1 trên bộ nhãn đối chiếu phân tách khối không gian >= 0,90 kèm đối chiếu độc lập với dữ liệu viễn thám bên ngoài; tính mật độ lai Sub-pixel cho cả Rừng tràm (`density.geojson`) và Cỏ ngập nước (`grass_density.geojson`) ở độ phân giải lưới 50×50 m và 100×100 m.", tracker=tracker)
     _add_bullet(doc, "Phát triển ứng dụng WebGIS liên thông 3 phân hệ thời gian thực: ", "gồm phân hệ Phân tích AI & So sánh biến động 2 kỳ, phân hệ Mini QGIS học chủ động (Đũa thần Z-score, Soi phổ, Duyệt 1-Click 30 mảng bất đồng, train nóng + Rollback) và phân hệ Luận văn & Sơ đồ đồng bộ trực tiếp theo vùng AOI.", tracker=tracker)
     _add_bullet(doc, "Tối ưu hiệu năng GPU và kiểm định phần mềm tự động toàn diện: ", "rút ngắn thời gian suy luận và vector hóa toàn VQG xuống dưới 15 giây trên GPU GTX 1650; vượt qua đầy đủ kiểm thử Backend API, AI Worker chống rò rỉ và kiểm thử giao diện Playwright E2E.", tracker=tracker)
 
     _add_heading_14(doc, "4. Phạm vi của đề tài", bookmark=(toc_bm_map["4. Phạm vi của đề tài"], 5), tracker=tracker, toc_key="4. Phạm vi của đề tài")
-    _add_bullet(doc, "Phạm vi không gian: ", "VQG Tràm Chim (được công nhận Khu Ramsar thứ 4 của Việt Nam và thứ 2.000 của thế giới ngày 22/5/2012) có tổng diện tích quản lý hành chính theo quy hoạch khoảng 7.313 ha gồm 5 phân khu A1–A5 và khu hành chính. Trong phạm vi đề tài, ranh giới phân tích thực tế từ `data/tram_chim_aoi.geojson` bao trùm hai khối đất ngập nước có đê bao chính: Khối Tây (các khu A1, A3, A4, A5 rộng 5.235,37 ha vector, tương ứng 5.257,45 ha trên lưới raster 10 m) và Khối Đông (Phân khu A2 rộng 1.885,44 ha vector, tương ứng 1.899,11 ha trên lưới 10 m), tổng cộng 7.120,8 ha diện tích vector trắc địa, 7.150,69 ha khi cắt phẳng trên WebGIS và 7.156,56 ha (715.656 pixel, 71,57 km²) trên lưới raster 10 m chuẩn hóa EPSG:32648.", tracker=tracker)
+    _add_bullet(doc, "Phạm vi không gian: ", "VQG Tràm Chim (được công nhận là Khu Ramsar thứ 4 của Việt Nam và thứ 2.000 của thế giới ngày 02/02/2012, tổ chức lễ đón nhận chứng chỉ ngày 22/5/2012 [26]) có tổng diện tích quản lý hành chính theo quy hoạch khoảng 7.313 ha gồm 5 phân khu A1–A5 và khu hành chính. Trong phạm vi đề tài, ranh giới phân tích thực tế từ `data/tram_chim_aoi.geojson` bao trùm hai khối đất ngập nước có đê bao chính: Khối Tây (các khu A1, A3, A4, A5 rộng 5.235,37 ha vector, tương ứng 5.257,45 ha trên lưới raster 10 m) và Khối Đông (Phân khu A2 rộng 1.885,44 ha vector, tương ứng 1.899,11 ha trên lưới 10 m), tổng cộng 7.120,8 ha diện tích vector trắc địa, 7.150,69 ha khi cắt phẳng trên WebGIS và 7.156,56 ha (715.656 pixel, 71,57 km²) trên lưới raster 10 m chuẩn hóa EPSG:32648.", tracker=tracker)
     _add_bullet(doc, "Phạm vi thời gian và chu kỳ thủy văn: ", "phân tích chuỗi 4 năm 2023–2026 gồm đủ 3 kỳ mùa mỗi năm (Mùa khô T1–T3, Chuyển mùa T4–T6, Mùa lũ T8–T11), đối chiếu độ trôi phổ 2022–2025 và số liệu kiểm kê rừng năm 2025 theo Quyết định 1106/QĐ-BNNMT ngày 31/3/2026 [1; 1].", tracker=tracker)
     _add_bullet(doc, "Phạm vi kỹ thuật và lưới sản phẩm: ", "bản đồ phân loại 4 lớp ở mức 10 m/pixel, lưới mật độ chuẩn 50×50 m (0,25 ha/ô) kèm tùy chọn 100×100 m (1,00 ha/ô), hỗ trợ hiển thị ảnh vệ tinh nội suy 2,5 m/px.", tracker=tracker)
 
@@ -1287,7 +1353,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
     _add_heading_14(doc, "3.2. Tự sinh hạt giống SLIC đa năm (1A/1B) và tách kênh đê", bookmark=(toc_bm_map["3.2. Tự sinh hạt giống SLIC đa năm (1A/1B) và tách kênh đê"], 26), tracker=tracker, toc_key="3.2. Tự sinh hạt giống SLIC đa năm (1A/1B) và tách kênh đê")
     _add_p(
         doc,
-        "Ở bước tạo dữ liệu mẫu tự động (`ai_worker/labeling/color_superpixel_labeler.py`), thuật toán gom cụm siêu điểm ảnh SLIC của Achanta và cộng sự (2012) [2; 2276] chia toàn cảnh thành `30.484` vùng đồng nhất theo màu phổ và khoảng cách không gian. Tiếp theo, hệ thống đối chiếu chuỗi ba năm `2024–2026` để loại `7.278` mảng có biến động bất thường về nhãn bỏ qua `IGNORE_INDEX = 255` và co biên 1 pixel (`10 m`) tránh trộn phổ ở mép tiếp giáp. Riêng lớp `1 (Rừng tràm)` được gom từ hai nhóm tiêu chí riêng trước khi hợp nhất: Nhóm 1A (tràm tán kín gồm `6.735` pixel với `NDVI_dry > 0,55`, `NDVI_flood > 0,52` và độ nhám `tex_B8` cao) và Nhóm 1B (tràm non hoặc tràm thưa gồm `880` pixel với `0,45 <= NDVI_dry <= 0,55` kèm tán xạ thân gỗ `VH > -15,8 dB`).",
+        "Ở bước tạo dữ liệu mẫu tự động (`ai_worker/labeling/color_superpixel_labeler.py`), thuật toán gom cụm siêu điểm ảnh SLIC của Achanta và cộng sự (2012) [2; 2276] chia toàn cảnh thành `30.484` vùng đồng nhất theo màu phổ và khoảng cách không gian. Tiếp theo, hệ thống đối chiếu chuỗi ba năm `2024–2026` để loại `7.278` mảng có biến động bất thường về nhãn bỏ qua `IGNORE_INDEX = 255` và co biên 1 pixel (`10 m`) tránh trộn phổ ở mép tiếp giáp. Riêng lớp `1` (Rừng tràm, áp trần cân bằng `8.000` pixel) được hợp thành từ ba nguồn hạt giống sạch ngoài vùng kiểm định: Nhóm 1A tự động từ SLIC (tràm tán kín gồm `6.735` pixel với `NDVI_dry > 0,55`, `NDVI_flood > 0,52` và độ nhám `tex_B8` cao), Nhóm 1B tự động từ SLIC (tràm non hoặc tràm thưa gồm `880` pixel với `0,45 <= NDVI_dry <= 0,55` kèm tán xạ thân gỗ `VH > -15,8 dB`) và `385` pixel từ vùng mẫu đối chiếu do người dùng khoanh vẽ đã qua bộ lọc xác thực phổ – radar (`NDVI_dry > 0,45` và `VH > -15,8 dB`).",
         indent_cm=1.0, tracker=tracker,
     )
     _add_p(
@@ -1349,16 +1415,19 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
     seed_s = a26.get("seed_stats", {})
     sc = seed_s.get("seed_counts", {"1": 8000, "2": 8000, "3": 5294, "4": 4413})
     vc = seed_s.get("val_counts", {"1": 360, "2": 325, "3": 157, "4": 170})
+    mel_1a = int(seed_s.get("melaleuca_1a_pixels", 6735))
+    mel_1b = int(seed_s.get("melaleuca_1b_pixels", 880))
+    mel_human = max(0, int(sc.get("1", 8000)) - mel_1a - mel_1b)
     _add_p(
         doc,
-        f"Về dữ liệu huấn luyện Mốc chuẩn 2026, bộ tự sinh hạt giống SLIC đa năm (2024–2026) chia cảnh VQG thành {_fmt_vn_int(seed_s.get('n_superpixels', 30484))} siêu điểm ảnh, lọc bỏ {_fmt_vn_int(seed_s.get('multiyear_ignored_segments', 7278))} mảng biến động bất thường về nhãn `255` và giữ lại bộ mẫu huấn luyện cân bằng 4 lớp gồm {_fmt_vn_int(sc.get('1', 8000))} pixel Rừng tràm (trong đó {_fmt_vn_int(seed_s.get('melaleuca_1a_pixels', 6735))} pixel Nhóm 1A tán kín và {_fmt_vn_int(seed_s.get('melaleuca_1b_pixels', 880))} pixel Nhóm 1B tràm non/tràm thưa), {_fmt_vn_int(sc.get('2', 8000))} pixel Cỏ ngập nước, {_fmt_vn_int(sc.get('3', 5294))} pixel Mặt nước và {_fmt_vn_int(sc.get('4', 4413))} pixel Đất trống / Đê kênh. Tập kiểm định độc lập theo khối không gian gồm {_fmt_vn_int(vc.get('1', 360))} Tràm, {_fmt_vn_int(vc.get('2', 325))} Cỏ, {_fmt_vn_int(vc.get('3', 157))} Nước và {_fmt_vn_int(vc.get('4', 170))} Đất/Đê (tổng cộng 1.012 pixel kiểm định phân tách khối hoàn toàn với ngưỡng lọc tràm `melaleuca_threshold = 0,65`).",
+        f"Về dữ liệu huấn luyện Mốc chuẩn 2026, bộ tự sinh hạt giống SLIC đa năm (2024–2026) chia cảnh VQG thành {_fmt_vn_int(seed_s.get('n_superpixels', 30484))} siêu điểm ảnh, lọc bỏ {_fmt_vn_int(seed_s.get('multiyear_ignored_segments', 7278))} mảng biến động bất thường về nhãn `255` và giữ lại bộ mẫu huấn luyện cân bằng 4 lớp gồm {_fmt_vn_int(sc.get('1', 8000))} pixel Rừng tràm (trong đó {_fmt_vn_int(mel_1a)} pixel SLIC Nhóm 1A tán kín, {_fmt_vn_int(mel_1b)} pixel SLIC Nhóm 1B tràm non/tràm thưa và {_fmt_vn_int(mel_human)} pixel vùng mẫu đối chiếu con người đã lọc xác thực phổ – radar), {_fmt_vn_int(sc.get('2', 8000))} pixel Cỏ ngập nước, {_fmt_vn_int(sc.get('3', 5294))} pixel Mặt nước và {_fmt_vn_int(sc.get('4', 4413))} pixel Đất trống / Đê kênh. Tập kiểm định độc lập theo khối không gian gồm {_fmt_vn_int(vc.get('1', 360))} Tràm, {_fmt_vn_int(vc.get('2', 325))} Cỏ, {_fmt_vn_int(vc.get('3', 157))} Nước và {_fmt_vn_int(vc.get('4', 170))} Đất/Đê (tổng cộng 1.012 pixel kiểm định phân tách khối hoàn toàn với ngưỡng lọc tràm `melaleuca_threshold = 0,65`).",
         indent_cm=1.0, tracker=tracker,
     )
 
     _add_heading_14(doc, "2. Kết quả Ablation, đồng huấn luyện 3 vòng và 4-Fold không gian", bookmark=(toc_bm_map["2. Kết quả Ablation, đồng huấn luyện 3 vòng và 4-Fold không gian"], 31), tracker=tracker, toc_key="2. Kết quả Ablation, đồng huấn luyện 3 vòng và 4-Fold không gian")
     _add_p(
         doc,
-        "Kết quả thử nghiệm Ablation đánh giá ảnh hưởng của từng nhóm cảm biến, kỳ mùa và cách gộp lớp được tổng hợp tại Bảng 9 và Hình 9. Khi phân loại đủ 7 lớp chỉ bằng ảnh quang học Sentinel-2 mùa lũ, chỉ số Macro-F1 dừng ở mức `0,2126` (hoặc `0,2387` nếu chỉ dùng Radar S1 mùa lũ và `0,3622` với Sentinel-2 mùa khô). Ghép hai mùa Khô + Lũ cùng Radar S1 đưa Macro-F1 lên `0,4885`; thêm mùa chuyển tiếp và tầng Satellite Embedding nâng lên `0,5315`; mô hình Random Forest ngữ cảnh không gian đạt `0,5773`, cao nhất ở bài toán 7 lớp. Sau khi chuẩn hóa về 4 lớp sinh thái qua đồng huấn luyện SLIC, Macro-F1 tăng lên `0,8056`, và đạt `0,9600` (`OA = 0,9644`) ở Mô hình Mốc chuẩn 2026 khi tách hạt giống 1A/1B và bổ sung lọc đa năm cùng hậu xử lý kênh đê.",
+        "Kết quả thử nghiệm Ablation đánh giá ảnh hưởng của từng nhóm cảm biến, kỳ mùa và cách gộp lớp được tổng hợp tại Bảng 9 và Hình 9. Khi phân loại đủ 7 lớp chỉ bằng ảnh quang học Sentinel-2 mùa lũ, chỉ số Macro-F1 dừng ở mức `0,2126` (hoặc `0,2387` nếu chỉ dùng Radar S1 mùa lũ và `0,3622` với Sentinel-2 mùa khô). Ghép hai mùa Khô + Lũ cùng Radar S1 đưa Macro-F1 lên `0,4885`; thêm mùa chuyển tiếp và tầng Satellite Embedding nâng lên `0,5315`; mô hình Random Forest ngữ cảnh không gian đạt `0,5773`, cao nhất ở bài toán 7 lớp. Sau khi chuẩn hóa về 4 lớp sinh thái qua đồng huấn luyện SLIC, mức đồng thuận trên tập kiểm định nội bộ đạt `0,8056`, và tăng lên `0,9600` (`OA = 0,9644`) ở Mô hình Mốc chuẩn 2026 trên bộ nhãn đối chiếu SLIC đa năm khi tách hạt giống 1A/1B và bổ sung hậu xử lý kênh đê.",
         indent_cm=1.0, tracker=tracker,
     )
 
@@ -1438,7 +1507,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
 
     _add_p(
         doc,
-        "Quan sát Bảng 10 và Hình 10 cho thấy vòng đồng huấn luyện số 2 đạt điểm tối ưu toàn cục (`val_macro_f1 = 0,9600`, `val_oa = 0,9644`, `IoU Rừng tràm = 0,9591`, `Cỏ ngập nước = 0,9315`, `Mặt nước = 0,9128`, `Đất trống / Đê kênh = 0,8902`), trước khi vòng 3 bắt đầu bão hòa nhẹ tại lớp hiếm (`0,9463`). Trong kiểm định chéo không gian 4-Fold độc lập, cả 4 fold đều đạt mức ổn định cao (`Macro-F1` từ `0,9535` đến `0,9636`, trung bình `0,9579`, `OA` trung bình `0,9611`); đặc biệt nhánh `U-Net` trực tiếp trên WebGIS GPU (trọng số độc lập 6 băng) đạt `best_val_miou = 0,5350` tại epoch 9 với `IoU Rừng tràm = 0,7910` và `Cỏ ngập nước = 0,7645`. Đồng thời, đường cong học theo tỷ lệ kích thước mẫu huấn luyện (Hình 11) chứng minh mô hình hội tụ sớm từ mốc `60%` mẫu (`0,522`) trở lên, cho thấy quy mô tập mẫu hiện tại đã đủ đại diện mà không bị thiếu hụt nghiêm trọng.",
+        "Quan sát Bảng 10 và Hình 10 cho thấy trên bộ nhãn đối chiếu SLIC đa năm phân tách khối không gian, vòng đồng huấn luyện số 2 đạt mức đồng thuận nội bộ cao nhất (`val_macro_f1 = 0,9600`, `val_oa = 0,9644`, `IoU Rừng tràm = 0,9591`, `Cỏ ngập nước = 0,9315`, `Mặt nước = 0,9128`, `Đất trống / Đê kênh = 0,8902`), trước khi vòng 3 bắt đầu bão hòa nhẹ tại lớp hiếm (`0,9463`). Trong kiểm định chéo không gian 4-Fold độc lập trên bộ nhãn đối chiếu này, cả 4 fold đều ổn định (`Macro-F1` từ `0,9535` đến `0,9636`, trung bình `0,9579`, `OA` trung bình `0,9611`); đặc biệt nhánh `U-Net` trực tiếp trên WebGIS GPU (trọng số độc lập 6 băng) đạt `best_val_miou = 0,5350` tại epoch 9 với `IoU Rừng tràm = 0,7910` và `Cỏ ngập nước = 0,7645`. Đồng thời, đường cong học theo tỷ lệ kích thước mẫu huấn luyện (Hình 11) chứng minh mô hình hội tụ sớm từ mốc `60%` mẫu (`0,522`) trở lên, cho thấy quy mô tập mẫu hiện tại đã đủ đại diện mà không bị thiếu hụt nghiêm trọng.",
         indent_cm=1.0, tracker=tracker,
     )
     _add_p(
@@ -1505,7 +1574,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
 
     _add_p(
         doc,
-        "Kết hợp số liệu chuỗi năm (Bảng 11) và chuỗi 12 kỳ mùa (Bảng 12) cho thấy tính nhất quán sinh thái rất cao của hệ thống: (1) cấu trúc thân gỗ Rừng tràm biến động nhẹ quanh năm trong cùng một năm quan trắc (chỉ tăng +0,47% đến +3,90% từ mùa khô sang mùa lũ do tán lá phát triển tốt), còn xu thế liên năm duy trì ổn định từ `2.624,30 ha` (2023) lên `2.921,75 ha` (2026), trung bình `2.760,04 ha` (`CV = 5,47%`); (2) năm `2023` giữ trữ lượng nước bề mặt cao ngay từ mùa khô (`589,20 ha`), sang chuyển mùa cỏ năng mọc phủ bớt bưng nông còn `424,76 ha` rồi tăng lại `498,24 ha` vào mùa lũ (Hình 13, Hình 14 và Hình 15); (3) năm `2024` chịu tác động khô hạn El Niño đầu năm nên đất khô/nền bùn lộ thiên tăng lên `123,67 ha` vào mùa khô và đạt đỉnh `460,71 ha` trong kỳ chuyển mùa nắng gắt (Hình 16, Hình 17 và Hình 18) trước khi ngập nước trở lại `534,39 ha` ở mùa lũ; và (4) hai năm `2025–2026` ghi nhận quá trình phục hồi rõ nét cả thảm rừng tràm lẫn thủy văn mùa lũ (`532,64 ha` mùa lũ 2025; Hình 19, Hình 20 và Hình 21 cho năm 2025 cùng Hình 22, Hình 23 và Hình 24 cho năm 2026).",
+        "Kết hợp số liệu chuỗi năm (Bảng 11) và chuỗi 12 kỳ mùa (Bảng 12) cho thấy tính nhất quán sinh thái rất cao của hệ thống: (1) cấu trúc thân gỗ Rừng tràm biến động nhẹ quanh năm trong cùng một năm quan trắc (chỉ tăng nhẹ +0,47% đến +1,13% từ mùa khô sang chuyển mùa và +0,81% đến +3,90% từ mùa khô sang mùa lũ do tán lá phát triển tốt trong mùa mưa lũ), còn xu thế liên năm duy trì ổn định từ `2.624,30 ha` (2023) lên `2.921,75 ha` (2026), trung bình `2.760,04 ha` (`CV = 5,47%`); (2) năm `2023` giữ trữ lượng nước bề mặt cao ngay từ mùa khô (`589,20 ha`), sang chuyển mùa cỏ năng mọc phủ bớt bưng nông còn `424,76 ha` rồi tăng lại `498,24 ha` vào mùa lũ (Hình 13, Hình 14 và Hình 15); (3) năm `2024` chịu tác động khô hạn El Niño đầu năm nên đất khô/nền bùn lộ thiên tăng lên `123,67 ha` vào mùa khô và đạt đỉnh `460,71 ha` trong kỳ chuyển mùa nắng gắt (Hình 16, Hình 17 và Hình 18) trước khi ngập nước trở lại `534,39 ha` ở mùa lũ; và (4) hai năm `2025–2026` ghi nhận quá trình phục hồi rõ nét cả thảm rừng tràm lẫn thủy văn mùa lũ (`532,64 ha` mùa lũ 2025; Hình 19, Hình 20 và Hình 21 cho năm 2025 cùng Hình 22, Hình 23 và Hình 24 cho năm 2026).",
         indent_cm=1.0, tracker=tracker,
     )
 
@@ -1609,6 +1678,9 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
     w_gr_min = _fmt_vn_float(min((float(s.get("grass_ha", 3481.92)) for s in west_rows), default=3481.92), 2)
     w_gr_max = _fmt_vn_float(max((float(s.get("grass_ha", 3899.35)) for s in west_rows), default=3899.35), 2)
     w_mel_gain = _fmt_vn_float(float(w26.get("melaleuca_ha", 1487.03)) - float(w23.get("melaleuca_ha", 1141.35)), 2)
+    w_gr_d_min = _fmt_vn_float(min((float(s.get("grass_mean_density_pct", 71.07)) for s in west_rows), default=71.07), 2)
+    w_gr_d_max = _fmt_vn_float(max((float(s.get("grass_mean_density_pct", 81.03)) for s in west_rows), default=81.03), 2)
+    w_gr_d_26 = _fmt_vn_float(float(w26.get("grass_mean_density_pct", 81.03)), 2)
 
     _add_p(
         doc,
@@ -1617,7 +1689,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
     )
     _add_p(
         doc,
-        f"Từ chênh lệch phân bố giữa Khối Tây và Khối Đông, các bảng thống kê hỗ trợ trực tiếp cho công tác điều tiết nước bảo tồn tại Vườn: tại Khối Tây (các tiểu khu A1, A3, A4, A5), việc giữ đồng cỏ ngập nước rộng `{w_gr_min}–{w_gr_max} ha` với mật độ trung bình `76,62%` nuôi dưỡng bãi kiếm ăn của sếu đầu đỏ nhưng cần theo dõi tốc độ lấn tán của tràm tái sinh (`+{w_mel_gain} ha` giai đoạn 2023–2026); còn tại Khối Đông (`Phân khu A2`) nơi rừng tràm phủ trên `75%` diện tích, công tác phòng chống cháy cần tập trung theo dõi độ ẩm thực vật và tuyến đê bao trong mùa khô từ tháng 1 đến tháng 4.",
+        f"Từ chênh lệch phân bố giữa Khối Tây và Khối Đông, các bảng thống kê hỗ trợ trực tiếp cho công tác điều tiết nước bảo tồn tại Vườn: tại Khối Tây (các tiểu khu A1, A3, A4, A5), việc giữ đồng cỏ ngập nước rộng `{w_gr_min}–{w_gr_max} ha` với mật độ cỏ trung bình trên lưới `50×50 m` đạt `{w_gr_d_min}%–{w_gr_d_max}%` (`{w_gr_d_26}%` vào năm 2026, cao hơn mức trung bình toàn Vườn `76,62%` tại Bảng 11) nuôi dưỡng bãi kiếm ăn của sếu đầu đỏ nhưng cần theo dõi tốc độ lấn tán của tràm tái sinh (`+{w_mel_gain} ha` giai đoạn 2023–2026); còn tại Khối Đông (`Phân khu A2`) nơi rừng tràm phủ trên `75%` diện tích, công tác phòng chống cháy cần tập trung theo dõi độ ẩm thực vật và tuyến đê bao trong mùa khô từ tháng 1 đến tháng 4.",
         indent_cm=1.0, tracker=tracker,
     )
 
@@ -1641,6 +1713,11 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
             ["Tỷ lệ che phủ rừng (%)", "42,03%", "Gần 5,3% (thấp nhất cả nước)", "39,90% (trên lưới 10 m 7.156,56 ha) / 39,93% (cắt vector WebGIS 7.150,69 ha)"],
         ],
         [3.6, 4.3, 3.6, 4.5],
+    )
+    _add_p(
+        doc,
+        "Lưu ý về phạm vi đối chiếu tại Bảng 15: Tỷ lệ che phủ rừng trong Quyết định số 1106/QĐ-BNNMT được tính riêng cho phần diện tích rừng đạt đủ tiêu chí thành rừng theo quy chuẩn kiểm kê lâm nghiệp quốc gia (`13.924.835 ha` trên tổng `14.971.553 ha` diện tích có rừng năm 2025 để đạt `42,03%`). Trong khi đó, Lớp 1 (Rừng tràm) trên bản đồ viễn thám 10 m của đề tài bao gồm cả rừng tràm tán kín (Nhóm 1A) lẫn tràm non, tràm thưa đang phục hồi (Nhóm 1B), nên con số `39,90%` (trên lưới `10 m`) hay `39,93%` (cắt biên vector) là phép so sánh gần đúng về độ phủ sinh thái tầng cây tràm, không đồng nhất trực tiếp 1:1 với diện tích rừng đủ tiêu chí kiểm kê lâm nghiệp.",
+        indent_cm=1.0, tracker=tracker,
     )
     _reg_fig(figs_dir / "fig_qd1106_comparison_2025_600dpi.png", 30, "Đối chiếu tỷ lệ che phủ rừng năm 2025 theo Quyết định 1106/QĐ-BNNMT và VQG Tràm Chim", width_cm=15.95)
 
@@ -1711,7 +1788,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
 
     _add_heading_14(doc, "1. Kết quả đạt được", bookmark=(toc_bm_map["1. Kết quả đạt được"], 36), tracker=tracker, toc_key="1. Kết quả đạt được")
     _add_bullet(doc, "Hoàn chỉnh hệ thống WebGIS + AI chạy GPU ổn định: ", "đóng gói thành công kiến trúc 5 container Docker (React WebGIS, FastAPI + WebSocket, Celery AI Worker CUDA, PostGIS, Redis), đạt thời gian phân tích và xuất bản đồ toàn VQG Tràm Chim (lưới 50×50 m) chỉ 8,60–9,12 giây trên GPU GTX 1650 nhờ gom lô ONNX CUDA và vector hóa Shapely 2 / Pyogrio (nhanh hơn ~7× so với phiên bản ban đầu).", tracker=tracker)
-    _add_bullet(doc, "Đạt độ chính xác phân loại 4 lớp cao và tái tạo chuỗi sinh thái 2023–2026 nhất quán: ", "Mô hình Mốc chuẩn 2026 tách chính xác cả tràm tán kín 1A lẫn tràm non/tràm thưa 1B và mạng kênh rạch hẹp, đạt Validation Macro-F1 = 0,9600 (4-Fold trung bình 0,9579), tái tạo chuỗi Rừng tràm 2023–2026 ổn định trong dải 2.624,30–2.921,75 ha (CV = 5,47%) cùng 12 cặp bản đồ và ảnh vệ tinh cắt chuẩn theo mùa, đối chiếu trực tiếp với số liệu Quyết định 1106/QĐ-BNNMT ngày 31/3/2026 [1; 1].", tracker=tracker)
+    _add_bullet(doc, "Đạt mức đồng thuận cao với bộ nhãn đối chiếu và kiểm định minh bạch trên dữ liệu độc lập: ", "trên bộ nhãn đối chiếu sinh từ hạt giống SLIC đa năm kết hợp vùng mẫu xác thực phổ (Mốc chuẩn 2026), mô hình phân tách ổn định tràm tán kín 1A, tràm non/tràm thưa 1B và mạng kênh rạch hẹp với mức đồng thuận nội bộ đạt Validation Macro-F1 = 0,9600 (kiểm định chéo không gian 4-Fold trung bình 0,9579). Khi kiểm định độc lập bên ngoài, bản đồ đạt mức đồng thuận không gian 74,03%–78,54% với dữ liệu toàn cầu ESA WorldCover [25] và JRC Global Surface Water [13; 418], đồng thời đạt OA = 0,6250 và Macro-F1 = 0,6222 trên tập điểm kiểm chứng độc lập `gold_test`; qua đó tái tạo chuỗi Rừng tràm 2023–2026 ổn định trong dải 2.624,30–2.921,75 ha (CV = 5,47%) cùng 12 thẻ bản đồ cắt chuẩn theo mùa và đối chiếu gần đúng với Quyết định 1106/QĐ-BNNMT ngày 31/3/2026 [1; 1].", tracker=tracker)
     _add_bullet(doc, "Đánh giá đầy đủ mật độ đa cấp cho cả Rừng tràm lẫn Cỏ ngập nước: ", "công thức lai Sub-pixel 50×50 m và 100×100 m phản ánh chi tiết từng phân khu (Khối Tây A1–A5 và Khối Đông A2), kết hợp phân hệ Mini QGIS (Đũa thần 26 ms, duyệt 1-Click 30 mảng bất đồng) và tab Luận văn xuất thẳng báo cáo Word chuẩn Trường Đại học Đồng Tháp; đạt 17/17 API tests, 56/56 Worker tests và kiểm thử Retina E2E không lỗi.", tracker=tracker)
 
     _add_heading_14(doc, "2. Hạn chế", bookmark=(toc_bm_map["2. Hạn chế"], 37), tracker=tracker, toc_key="2. Hạn chế")
@@ -1777,6 +1854,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
         "[23] Online truy cập vào ngày 15 tháng 12 năm 2026: https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S1_GRD",
         "[24] Online truy cập vào ngày 15 tháng 12 năm 2026: https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED",
         "[25] Online truy cập vào ngày 15 tháng 12 năm 2026: https://developers.google.com/earth-engine/datasets/catalog/ESA_WorldCover_v200",
+        "[26] Online truy cập vào ngày 15 tháng 12 năm 2026: https://rsis.ramsar.org/ris/2000",
     ]
     for w_entry in bib_web:
         _add_p(doc, w_entry, indent_cm=0.0, tracker=tracker)
@@ -1846,6 +1924,7 @@ def _compile_docx(out_path: Path, toc_pages: Optional[Dict[str, str]] = None) ->
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
+    media_td_ctx.cleanup()
     return expected_toc_spec, fig_entries, tbl_entries, tracker.pages
 
 
