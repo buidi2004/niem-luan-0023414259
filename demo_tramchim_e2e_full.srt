@@ -1,0 +1,135 @@
+1
+00:00:11,125 --> 00:00:18,316
+Chương 1 • Chào mừng đến với WebGIS Giám sát VQG Tràm Chim (NLCNPM23CS-28) gồm 3 phân hệ thời gian thực.
+
+2
+00:00:18,316 --> 00:00:25,573
+Thanh trạng thái hiển thị trực tiếp GEE, mô hình AI U-Net, Celery Worker và kết nối WebSocket (WS).
+
+3
+00:00:25,573 --> 00:00:32,067
+Bấm 'Zoom AOI' để tự động căn khung chuẩn toàn bộ ranh giới VQG Tràm Chim (7.156,56 ha).
+
+4
+00:00:32,067 --> 00:00:39,066
+Góc dưới phải là chú giải 4 lớp phủ chuẩn 10 m và 3 cấp mật độ Rừng tràm trên lưới 50×50 m.
+
+5
+00:00:39,066 --> 00:00:42,716
+Chương 2 • Thử đổi nhanh giữa 5 bản đồ nền: Vệ tinh, Đường phố, Địa hình, Nền sáng và Nền tối.
+
+6
+00:00:42,716 --> 00:00:48,739
+Chế độ nền Đường phố giúp định vị tuyến kênh, đê bao và đường giao thông xung quanh Vườn.
+
+7
+00:00:48,739 --> 00:00:54,376
+Chế độ Địa hình làm nổi rõ các vùng trũng lung nước tự nhiên và phân khu bảo tồn.
+
+8
+00:00:54,376 --> 00:01:00,094
+Chế độ Nền tối tăng độ tương phản khi trình chiếu hoặc soi mật độ rừng tràm ban đêm.
+
+9
+00:01:00,094 --> 00:01:05,485
+Quay về nền Vệ tinh để đối chiếu trực tiếp với lớp ảnh Google Earth Engine 2.5m.
+
+10
+00:01:05,485 --> 00:01:12,784
+Bấm 'Bật ảnh 2.5m' để nạp ảnh Sentinel-2 tái lấy mẫu sắc nét trực tiếp từ Google Earth Engine.
+
+11
+00:01:12,784 --> 00:01:19,356
+Đổi nhanh năm quan trắc sang 2024 (năm chịu ảnh hưởng khô hạn El Niño đầu mùa).
+
+12
+00:01:19,356 --> 00:01:26,340
+Chuyển sang kỳ Mùa lũ (T8–T11) để theo dõi mực nước ngập sâu và mạng kênh rạch.
+
+13
+00:01:26,340 --> 00:01:36,046
+Bấm nút S2/S1 để ưu tiên Radar Sentinel-1 xuyên mây khi mùa lũ có nhiều mây dày.
+
+14
+00:01:36,046 --> 00:01:41,616
+Quay lại mốc năm 2025 để đối chiếu cùng số liệu kiểm kê rừng QĐ 1106/QĐ-BNNMT.
+
+15
+00:01:41,616 --> 00:01:46,410
+Chọn Mùa khô (T1–T3) — thời điểm quang học sạch mây gần 100%, rõ ranh tràm và cỏ.
+
+16
+00:01:46,410 --> 00:02:14,605
+Phóng to mượt vào vùng lõi rừng tràm – cỏ ngập nước và kéo rê bản đồ kiểm tra ranh kênh.
+
+17
+00:02:14,605 --> 00:02:18,608
+Nhấn Zoom AOI để trở về toàn cảnh cả hai khối Tây (A1–A5) và Đông (A2).
+
+18
+00:02:18,608 --> 00:02:28,270
+Chương 3 • Tab 'Phân tích AI': chọn chế độ mô hình U-Net/Ensemble và cỡ lưới 50×50 m hoặc 100×100 m.
+
+19
+00:02:28,270 --> 00:02:35,760
+Trước khi chạy AI, bấm 'Soi cảnh S2/S1' (Preflight) để kiểm tra tỷ lệ mây và số cảnh vệ tinh khả dụng.
+
+20
+00:02:35,760 --> 00:02:42,889
+Khi bấm 'Phân tích vùng đã chọn', GPU GTX 1650 (ONNX CUDA) xử lý toàn Vườn chỉ ~8,7 giây/năm.
+
+21
+00:02:42,889 --> 00:02:52,106
+Kết quả xong cho phép tải trực tiếp gói QGIS (.zip) gồm GeoTIFF, GeoJSON, ảnh và file màu .qml.
+
+22
+00:02:52,106 --> 00:03:04,524
+Bảng lịch sử lưu trữ mọi phiên phân tích trong PostGIS để xem lại hoặc so sánh tức thì.
+
+23
+00:03:04,524 --> 00:03:11,519
+Chương 4 • Tab 'Mini QGIS': công cụ gán nhãn & học chủ động ngay trên trình duyệt.
+
+24
+00:03:11,519 --> 00:03:19,513
+Mặc định bật nền màu giả B8-B4-B3: Tràm đỏ sẫm sần, Cỏ hồng mượt, Nước đen, Đất/Đê trắng tím.
+
+25
+00:03:19,513 --> 00:03:30,131
+Mẹo nhanh cho người mới: giữ phím 'R' để soi ảnh màu thật RGB, nhả tay sẽ về ngay B8-B4-B3.
+
+26
+00:03:30,131 --> 00:03:36,812
+Công cụ 'Kéo ô' phù hợp khoanh nhanh lõi rừng tràm hoặc mặt hồ đồng nhất (≥ 400 m²).
+
+27
+00:03:36,812 --> 00:03:43,517
+Công cụ 'Đường' chuyên vẽ bờ đê/kênh mảnh — backend tự mở rộng buffer 10–20 m không mất mẫu.
+
+28
+00:03:43,517 --> 00:03:51,182
+Công cụ 'Đũa thần' dùng chuẩn Z-score 6 chiều, click 1 điểm là tách vùng cùng phổ trong 26 ms.
+
+29
+00:03:51,182 --> 00:04:00,630
+Khi phân vân màu, chọn 'Soi phổ ?' rồi bấm vào bản đồ để AI đọc NDVI, MNDWI và gợi ý Top lớp.
+
+30
+00:04:00,630 --> 00:04:09,832
+Bước 2: Bấm 'Lưu & Ép Mask AI' để làm sạch đa giác, lọc chồng lấn và cắt patch huấn luyện 256×256.
+
+31
+00:04:09,832 --> 00:04:22,566
+Bước 3: Bấm 'Huấn luyện U-Net' để fine-tune ngay trên GPU GTX 1650 kèm biểu đồ IoU & nút Rollback.
+
+32
+00:04:22,566 --> 00:04:30,973
+Khu vực 'Đối chiếu & So sánh nhiều Báo cáo' giúp so sánh A vs B trực tiếp theo Macro-F1 và OA.
+
+33
+00:04:30,973 --> 00:04:47,574
+Đối chiếu bối cảnh chính thức theo Quyết định 1106/QĐ-BNNMT (2025) & kiểm định độc lập minh bạch.
+
+34
+00:04:47,574 --> 00:05:35,005
+Toàn cảnh VQG Tràm Chim — Hệ thống đã sẵn sàng phục vụ nghiên cứu và bảo tồn.
