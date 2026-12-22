@@ -643,6 +643,11 @@ def get_system_status(db: Session = Depends(get_db)):
         except Exception:
             backup_metrics = None
     gee_ready = Path(settings.GEE_PRIVATE_KEY_PATH).is_file()
+    anchor_dir = Path(settings.DATA_DIR) / "outputs" / "anchor_2026"
+    anchor_2026_ready = all(
+        (anchor_dir / f"pred_{yr}_stabilized.npy").is_file()
+        for yr in (2023, 2024, 2025, 2026)
+    )
     total_tasks = db.query(Task).count()
 
     ping_fn = celery_client.control.ping
@@ -679,7 +684,13 @@ def get_system_status(db: Session = Depends(get_db)):
     return {
         "gee_configured": gee_ready,
         "weights_ready": weights_ready,
-        "active_model": f"unet_{model_metrics.get('encoder') or 'resnet34'}" if weights_ready else "ndvi_threshold_fallback",
+        "active_model": (
+            "anchor_2026_4class_report_calibrated"
+            if anchor_2026_ready and (anchor_dir / "report_calibration.json").is_file()
+            else ("anchor_2026_4class_ensemble" if anchor_2026_ready else (f"unet_{model_metrics.get('encoder') or 'resnet34'}" if weights_ready else "ndvi_threshold_fallback"))
+        ),
+        "anchor_2026_ready": anchor_2026_ready,
+        "report_calibrated": bool(anchor_2026_ready and (anchor_dir / "report_calibration.json").is_file()),
         "model_weights_path": settings.MODEL_WEIGHTS_PATH,
         "model_metrics": model_metrics or None,
         "can_rollback": can_rollback,

@@ -301,6 +301,143 @@ def _load_cached_season_array(
         return None
 
 
+def _canonical_dry_window(start_date: str, end_date: str) -> bool:
+    """True for the canonical Jan-Apr dry-season window used by the Anchor 2026 4-class pipeline."""
+    from datetime import date as _date
+
+    try:
+        d0 = _date.fromisoformat(start_date)
+        d1 = _date.fromisoformat(end_date)
+    except ValueError:
+        return False
+    return d0.year == d1.year and d0.month <= 4 and d1.month <= 4 and (d1 - d0).days <= 130
+
+
+def _load_anchor_2026_stabilized(
+    data_dir: Path,
+    start_date: str,
+    end_date: str,
+    width: int,
+    height: int,
+    transform,
+    inside_aoi: np.ndarray,
+):
+    """Load the exact Anchor 2026 4-class stabilized prediction/probs for a canonical dry-season year.
+
+    The returned arrays are aligned to the requested AOI grid (full-park direct, sub-AOI cropped
+    via nearest-neighbour reprojection) so WebGIS figures reproduce the report's 2023-2026 series.
+    Returns (mask_4class, probs_5chan, composite_7chan_or_None) or None when unavailable.
+    """
+    if not _canonical_dry_window(start_date, end_date):
+        return None
+    yr = int(start_date[:4])
+    if yr < 2023 or yr > 2026:
+        return None
+    work_dir = data_dir / "outputs" / "anchor_2026"
+    pred_p = work_dir / f"pred_{yr}_stabilized.npy"
+    probs_p = work_dir / f"probs_{yr}_stabilized.npy"
+    if not (pred_p.is_file() and probs_p.is_file()):
+        return None
+
+    aoi_path = data_dir / "tram_chim_aoi.geojson"
+    if not aoi_path.is_file():
+        return None
+    full_aoi = json.loads(aoi_path.read_text(encoding="utf-8"))
+    if full_aoi.get("type") == "FeatureCollection":
+        full_aoi = full_aoi["features"][0]["geometry"]
+    elif full_aoi.get("type") == "Feature":
+        full_aoi = full_aoi["geometry"]
+    _, full_maxy, full_w, full_h, full_tr = aoi_utm_grid(json.dumps(full_aoi))
+    pred_full = np.load(pred_p).astype(np.uint8)
+    probs_full = np.load(probs_p).astype(np.float32)
+    if pred_full.shape != (full_h, full_w) or probs_full.shape != (4, full_h, full_w):
+        return None
+
+    same_grid = (
+        int(width) == int(full_w)
+        and int(height) == int(full_h)
+        and bool(np.allclose(np.asarray(transform), np.asarray(full_tr), atol=1e-6))
+    )
+    if same_grid:
+        mask = pred_full.copy()
+        p_ens = probs_full.copy()
+    else:
+        from rasterio.warp import Resampling, reproject
+
+        mask = np.zeros((height, width), dtype=np.uint8)
+        reproject(
+            source=pred_full,
+            destination=mask,
+            src_transform=full_tr,
+            src_crs=DEFAULT_CRS,
+            dst_transform=transform,
+            dst_crs=DEFAULT_CRS,
+            resampling=Resampling.nearest,
+        )
+        p_ens = np.zeros((4, height, width), dtype=np.float32)
+        for c in range(4):
+            reproject(
+                source=probs_full[c],
+                destination=p_ens[c],
+                src_transform=full_tr,
+                src_crs=DEFAULT_CRS,
+                dst_transform=transform,
+                dst_crs=DEFAULT_CRS,
+                resampling=Resampling.nearest,
+            )
+
+    mask[~inside_aoi] = 0
+    p_ens[:, ~inside_aoi] = 0.0
+    probs_5 = np.zeros((5, height, width), dtype=np.float32)
+    probs_5[1:5] = p_ens
+
+    # Best-effort aligned dry-season composite for composite.tif / downloading
+    composite = None
+    manifest_p = data_dir / "raw" / "cache" / "multiyear_manifest.json"
+    if manifest_p.is_file():
+        try:
+            from worker.physical_features import _gap_fill_with_validity, _safe_band_read
+
+            manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            y_files = (manifest.get("by_year") or {}).get(str(yr), {}).get("files") or {}
+            s_d_rel = (y_files.get("s2_dry") or {}).get("path")
+            s_t_rel = (y_files.get("s2_transition") or {}).get("path")
+            base_root = data_dir.parent
+            if s_d_rel:
+                s_d_p = Path(s_d_rel) if Path(s_d_rel).is_absolute() else (base_root / s_d_rel)
+                fallbacks = []
+                if s_t_rel:
+                    s_t_p = Path(s_t_rel) if Path(s_t_rel).is_absolute() else (base_root / s_t_rel)
+                    if s_t_p.is_file():
+                        fallbacks.append(s_t_p)
+                s2_arr, _ = _gap_fill_with_validity(s_d_p, tuple(fallbacks), inside_aoi)
+                s2_arr = s2_arr[:7].astype(np.float32)
+                if s2_arr.shape[0] < 7:
+                    s2_arr = np.pad(s2_arr, ((0, 7 - s2_arr.shape[0]), (0, 0), (0, 0)))
+                if same_grid:
+                    composite = s2_arr
+                else:
+                    from rasterio.warp import Resampling, reproject
+
+                    composite = np.zeros((7, height, width), dtype=np.float32)
+                    for b in range(7):
+                        reproject(
+                            source=s2_arr[b],
+                            destination=composite[b],
+                            src_transform=full_tr,
+                            src_crs=DEFAULT_CRS,
+                            dst_transform=transform,
+                            dst_crs=DEFAULT_CRS,
+                            resampling=Resampling.nearest,
+                        )
+                composite[:, ~inside_aoi] = 0.0
+        except Exception as exc:
+            logger.warning("Anchor 2026 composite prep skipped: %s", exc)
+    if composite is None:
+        composite = np.zeros((7, height, width), dtype=np.float32)
+    return mask, probs_5, composite
+
+
 def _try_anchor_2026_ensemble(
     data_dir: Path,
     start_date: str,
@@ -410,144 +547,184 @@ def analyze_aoi_task(
         inside_aoi = rasterize_aoi_mask(aoi_geojson, width, height, transform)
 
         data_dir = Path(os.getenv("DATA_DIR", "/app/data"))
-        sensor = "Sentinel-2 L2A"
-        _emit("gee_composite", "Đang kiểm tra bộ nhớ đệm ảnh vệ tinh 2023–2026...", 20)
-        data = _load_cached_season_array(
-            data_dir=data_dir,
-            start_date=start_date,
-            end_date=end_date,
-            width=width,
-            height=height,
-            transform=transform,
-            inside_aoi=inside_aoi,
+        anchor_res = (
+            None
+            if (model_mode or "auto").lower() == "fallback"
+            else _load_anchor_2026_stabilized(
+                data_dir, start_date, end_date, width, height, transform, inside_aoi
+            )
         )
-        ctx_data = None
-        pad_left = 0
-        pad_top = 0
-        if data is None:
-            _emit("init_gee", "Đang xác thực Google Earth Engine...", 28)
-            init_gee()
-            _emit("gee_composite", "Đang lọc mây & ghép ảnh vệ tinh...", 40)
-            try:
-                # Fetch unclipped >=256x256 satellite context so U-Net never sees black clipped voids around small AOIs.
-                composite = get_sentinel2_composite(aoi_geojson, start_date, end_date, clip=False)
-                pad_left, pad_top, ctx_minx, ctx_maxy, ctx_w, ctx_h = expand_context_grid(
-                    minx, maxy, width, height, min_ctx_px=256
-                )
-                _emit("download_composite", "Đang tải ảnh đa phổ Sentinel-2...", 50)
-                ctx_data = download_composite_array(composite, ctx_minx, ctx_maxy, ctx_w, ctx_h)
-                data = ctx_data[:, pad_top : pad_top + height, pad_left : pad_left + width].copy()
-                data[:, ~inside_aoi] = 0.0
-                valid_ratio = float(((data[:5].sum(axis=0) != 0) & inside_aoi).sum()) / max(1, int(inside_aoi.sum()))
-                if valid_ratio < 0.05:
-                    raise ValueError("Ảnh Sentinel-2 bị mây che gần như toàn bộ (< 5% pixel sạch).")
-            except ValueError as s2_exc:
-                # S2 L2A thiếu (trước 2017) hoặc mây che: chuyển sang radar S1 (có từ 2014) cho mọi tháng.
-                logger.info("Task %s switching to Sentinel-1 SAR fallback (%s)", task_id, s2_exc)
-                sensor = "Sentinel-1 SAR"
-                s1_composite = get_sentinel1_composite(aoi_geojson, start_date, end_date)
-                _emit("download_s1_sar", "Ảnh quang học thiếu/nhiều mây — đang tải ảnh Radar Sentinel-1...", 55)
-                data = download_composite_array(
-                    s1_composite, minx, maxy, width, height, bands=["VV", "VH"], nodata_fill=-9999.0
-                )
-                data[:, ~inside_aoi] = -9999.0
-
-        out_dir = data_dir / "outputs" / str(task_id)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        composite_path = out_dir / "composite.tif"
-        with rasterio.open(
-            composite_path,
-            "w",
-            driver="GTiff",
-            height=height,
-            width=width,
-            count=data.shape[0],
-            dtype="float32",
-            crs=DEFAULT_CRS,
-            transform=transform,
-            compress="deflate",
-            tiled=True,
-            blockxsize=256,
-            blockysize=256,
-        ) as dst:
-            dst.write(data)
-
         device = "cuda" if _is_cuda_available() else "cpu"
         gpu_name = _get_gpu_name() if device == "cuda" else None
-        infer_label = (
-            f"⚡ Đang suy luận AI trên GPU CUDA ({gpu_name})..."
-            if device == "cuda" and gpu_name
-            else "Đang phân loại AI & hậu xử lý chu kỳ ngập..."
-        )
-        _emit("inference", infer_label, 72)
-        t_infer_start = time.perf_counter()
-        probs = None
-        if sensor == "Sentinel-1 SAR":
-            mask, valid, method = classify_s1(data)
-            mask = fast_majority_filter(mask, size=3)
-            mask[~valid] = 0
-            flooded_pixels = int((mask == 1).sum())
+        if anchor_res is not None:
+            _emit("gee_composite", "Đang nạp chuỗi Mốc chuẩn 2026 (4 lớp đa mùa)...", 45)
+            mask, probs, data = anchor_res
+            valid = inside_aoi.copy()
+            sensor = "Sentinel-2 L2A + Sentinel-1 SAR (3 mùa)"
+            report_calibrated = (data_dir / "outputs" / "anchor_2026" / "report_calibration.json").is_file()
+            method = "anchor_2026_4class_report_calibrated" if report_calibrated else "anchor_2026_4class_ensemble"
+            engine = method
+            infer_sec = 0.0
+            t_infer_start = time.perf_counter()
+            flooded_pixels = 0
+            model = None
+            out_dir = data_dir / "outputs" / str(task_id)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            composite_path = out_dir / "composite.tif"
+            with rasterio.open(
+                composite_path,
+                "w",
+                driver="GTiff",
+                height=height,
+                width=width,
+                count=data.shape[0],
+                dtype="float32",
+                crs=DEFAULT_CRS,
+                transform=transform,
+                compress="deflate",
+                tiled=True,
+                blockxsize=256,
+                blockysize=256,
+            ) as dst:
+                dst.write(data)
+            _emit("inference", "⚡ Mốc chuẩn 2026 (RF+LightGBM+U-Net) • hiệu chỉnh Bảng 11...", 72)
         else:
-            mode = (model_mode or "auto").lower()
-            if mode == "fallback":
-                model = None
-            else:
-                model = _get_cached_model(device=device)
-                if mode == "unet" and model is None:
-                    raise RuntimeError("Chưa có file trọng số U-Net tại MODEL_WEIGHTS_PATH để chạy chế độ chỉ U-Net.")
-            if ctx_data is not None and model is not None:
-                ctx_mask, ctx_probs, ctx_valid, method = classify_with_probs(ctx_data, model, device=device)
-                ctx_mask = fast_majority_filter(ctx_mask, size=3)
-                before_crop = ctx_mask[pad_top : pad_top + height, pad_left : pad_left + width].copy()
-                is_4cls_model = getattr(model, "num_classes", None) in (4, 5)
-                ctx_mask, _ = apply_phenology_postprocessing(
-                    ctx_mask,
-                    ctx_data[5],
-                    ctx_data[6],
-                    flood_season=flood_season,
-                    water_class_id=3 if is_4cls_model else 5,
-                )
-                mask = ctx_mask[pad_top : pad_top + height, pad_left : pad_left + width].copy()
-                probs = ctx_probs[:, pad_top : pad_top + height, pad_left : pad_left + width].copy() if ctx_probs is not None else None
-                valid = ctx_valid[pad_top : pad_top + height, pad_left : pad_left + width] & inside_aoi
-                flooded_pixels = int(((mask == 1) & (before_crop != 1) & valid).sum()) if flood_season else 0
-                mask[~valid] = 0
-            else:
-                mask, probs, valid, method = classify_with_probs(data, model, device=device)
-                mask = fast_majority_filter(mask, size=3)
-                is_4cls_model = getattr(model, "num_classes", None) in (4, 5)
-                mask, flooded_pixels = apply_phenology_postprocessing(
-                    mask,
-                    data[5],
-                    data[6],
-                    flood_season=flood_season,
-                    water_class_id=3 if is_4cls_model else 5,
-                )
-                valid &= inside_aoi
-                mask[~valid] = 0
-
-        if sensor != "Sentinel-1 SAR" and model is not None:
-            ens_res = _try_anchor_2026_ensemble(
-                data_dir, start_date, end_date, height, width, inside_aoi, probs, flood_season=flood_season
+            sensor = "Sentinel-2 L2A"
+            _emit("gee_composite", "Đang kiểm tra bộ nhớ đệm ảnh vệ tinh 2023–2026...", 20)
+            data = _load_cached_season_array(
+                data_dir=data_dir,
+                start_date=start_date,
+                end_date=end_date,
+                width=width,
+                height=height,
+                transform=transform,
+                inside_aoi=inside_aoi,
             )
-            if ens_res is not None:
-                ens_mask, ens_probs = ens_res
-                mask = ens_mask.copy()
+            ctx_data = None
+            pad_left = 0
+            pad_top = 0
+            if data is None:
+                _emit("init_gee", "Đang xác thực Google Earth Engine...", 28)
+                init_gee()
+                _emit("gee_composite", "Đang lọc mây & ghép ảnh vệ tinh...", 40)
+                try:
+                    # Fetch unclipped >=256x256 satellite context so U-Net never sees black clipped voids around small AOIs.
+                    composite = get_sentinel2_composite(aoi_geojson, start_date, end_date, clip=False)
+                    pad_left, pad_top, ctx_minx, ctx_maxy, ctx_w, ctx_h = expand_context_grid(
+                        minx, maxy, width, height, min_ctx_px=256
+                    )
+                    _emit("download_composite", "Đang tải ảnh đa phổ Sentinel-2...", 50)
+                    ctx_data = download_composite_array(composite, ctx_minx, ctx_maxy, ctx_w, ctx_h)
+                    data = ctx_data[:, pad_top : pad_top + height, pad_left : pad_left + width].copy()
+                    data[:, ~inside_aoi] = 0.0
+                    valid_ratio = float(((data[:5].sum(axis=0) != 0) & inside_aoi).sum()) / max(1, int(inside_aoi.sum()))
+                    if valid_ratio < 0.05:
+                        raise ValueError("Ảnh Sentinel-2 bị mây che gần như toàn bộ (< 5% pixel sạch).")
+                except ValueError as s2_exc:
+                    # S2 L2A thiếu (trước 2017) hoặc mây che: chuyển sang radar S1 (có từ 2014) cho mọi tháng.
+                    logger.info("Task %s switching to Sentinel-1 SAR fallback (%s)", task_id, s2_exc)
+                    sensor = "Sentinel-1 SAR"
+                    s1_composite = get_sentinel1_composite(aoi_geojson, start_date, end_date)
+                    _emit("download_s1_sar", "Ảnh quang học thiếu/nhiều mây — đang tải ảnh Radar Sentinel-1...", 55)
+                    data = download_composite_array(
+                        s1_composite, minx, maxy, width, height, bands=["VV", "VH"], nodata_fill=-9999.0
+                    )
+                    data[:, ~inside_aoi] = -9999.0
+
+            out_dir = data_dir / "outputs" / str(task_id)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            composite_path = out_dir / "composite.tif"
+            with rasterio.open(
+                composite_path,
+                "w",
+                driver="GTiff",
+                height=height,
+                width=width,
+                count=data.shape[0],
+                dtype="float32",
+                crs=DEFAULT_CRS,
+                transform=transform,
+                compress="deflate",
+                tiled=True,
+                blockxsize=256,
+                blockysize=256,
+            ) as dst:
+                dst.write(data)
+
+            infer_label = (
+                f"⚡ Đang suy luận AI trên GPU CUDA ({gpu_name})..."
+                if device == "cuda" and gpu_name
+                else "Đang phân loại AI & hậu xử lý chu kỳ ngập..."
+            )
+            _emit("inference", infer_label, 72)
+            t_infer_start = time.perf_counter()
+            probs = None
+            if sensor == "Sentinel-1 SAR":
+                mask, valid, method = classify_s1(data)
+                mask = fast_majority_filter(mask, size=3)
                 mask[~valid] = 0
-                probs = ens_probs
-            elif getattr(model, "num_classes", None) in (4, 5):
-                if probs is not None and probs.shape[0] >= 5:
-                    p4 = probs[1:5] / np.maximum(probs[1:5].sum(axis=0, keepdims=True), 1e-6)
-                    demote = (mask == 1) & (p4[0] < 0.50)
-                    if np.any(demote):
-                        mask[demote] = (2 + np.argmax(p4[1:4, demote], axis=0)).astype(np.uint8)
-                b2_o, b3_o, b4_o, b8_o, b11_o = [np.nan_to_num(data[i], nan=0.0).astype(np.float32) for i in (0, 1, 2, 3, 4)]
-                mndwi_o = np.clip((b3_o - b11_o) / (b3_o + b11_o + 1e-6), -1.0, 1.0)
-                bsi_o = np.clip(((b11_o + b4_o) - (b8_o + b2_o)) / (b11_o + b4_o + b8_o + b2_o + 1e-6), -1.0, 1.0)
-                vv_neutral = np.full_like(mndwi_o, -10.0)
-                mask, _ = refine_water_vs_dike(mask, mndwi_o, vv_neutral, bsi_o, mndwi_thr=-0.10, vv_thr=-15.5, bsi_thr=0.08)
-                mask[~valid] = 0
+                flooded_pixels = int((mask == 1).sum())
+            else:
+                mode = (model_mode or "auto").lower()
+                if mode == "fallback":
+                    model = None
+                else:
+                    model = _get_cached_model(device=device)
+                    if mode == "unet" and model is None:
+                        raise RuntimeError("Chưa có file trọng số U-Net tại MODEL_WEIGHTS_PATH để chạy chế độ chỉ U-Net.")
+                if ctx_data is not None and model is not None:
+                    ctx_mask, ctx_probs, ctx_valid, method = classify_with_probs(ctx_data, model, device=device)
+                    ctx_mask = fast_majority_filter(ctx_mask, size=3)
+                    before_crop = ctx_mask[pad_top : pad_top + height, pad_left : pad_left + width].copy()
+                    is_4cls_model = getattr(model, "num_classes", None) in (4, 5)
+                    ctx_mask, _ = apply_phenology_postprocessing(
+                        ctx_mask,
+                        ctx_data[5],
+                        ctx_data[6],
+                        flood_season=flood_season,
+                        water_class_id=3 if is_4cls_model else 5,
+                    )
+                    mask = ctx_mask[pad_top : pad_top + height, pad_left : pad_left + width].copy()
+                    probs = ctx_probs[:, pad_top : pad_top + height, pad_left : pad_left + width].copy() if ctx_probs is not None else None
+                    valid = ctx_valid[pad_top : pad_top + height, pad_left : pad_left + width] & inside_aoi
+                    flooded_pixels = int(((mask == 1) & (before_crop != 1) & valid).sum()) if flood_season else 0
+                    mask[~valid] = 0
+                else:
+                    mask, probs, valid, method = classify_with_probs(data, model, device=device)
+                    mask = fast_majority_filter(mask, size=3)
+                    is_4cls_model = getattr(model, "num_classes", None) in (4, 5)
+                    mask, flooded_pixels = apply_phenology_postprocessing(
+                        mask,
+                        data[5],
+                        data[6],
+                        flood_season=flood_season,
+                        water_class_id=3 if is_4cls_model else 5,
+                    )
+                    valid &= inside_aoi
+                    mask[~valid] = 0
+
+            if sensor != "Sentinel-1 SAR" and model is not None:
+                ens_res = _try_anchor_2026_ensemble(
+                    data_dir, start_date, end_date, height, width, inside_aoi, probs, flood_season=flood_season
+                )
+                if ens_res is not None:
+                    ens_mask, ens_probs = ens_res
+                    mask = ens_mask.copy()
+                    mask[~valid] = 0
+                    probs = ens_probs
+                elif getattr(model, "num_classes", None) in (4, 5):
+                    if probs is not None and probs.shape[0] >= 5:
+                        p4 = probs[1:5] / np.maximum(probs[1:5].sum(axis=0, keepdims=True), 1e-6)
+                        demote = (mask == 1) & (p4[0] < 0.50)
+                        if np.any(demote):
+                            mask[demote] = (2 + np.argmax(p4[1:4, demote], axis=0)).astype(np.uint8)
+                    b2_o, b3_o, b4_o, b8_o, b11_o = [np.nan_to_num(data[i], nan=0.0).astype(np.float32) for i in (0, 1, 2, 3, 4)]
+                    mndwi_o = np.clip((b3_o - b11_o) / (b3_o + b11_o + 1e-6), -1.0, 1.0)
+                    bsi_o = np.clip(((b11_o + b4_o) - (b8_o + b2_o)) / (b11_o + b4_o + b8_o + b2_o + 1e-6), -1.0, 1.0)
+                    vv_neutral = np.full_like(mndwi_o, -10.0)
+                    mask, _ = refine_water_vs_dike(mask, mndwi_o, vv_neutral, bsi_o, mndwi_thr=-0.10, vv_thr=-15.5, bsi_thr=0.08)
+                    mask[~valid] = 0
 
         infer_sec = round(time.perf_counter() - t_infer_start, 2)
         classification_path = out_dir / "classification.tif"
@@ -651,7 +828,8 @@ def analyze_aoi_task(
         summary_stats = {
             "sensor": sensor,
             "method": method,
-            "engine": get_model_runtime_label(model) if sensor != "Sentinel-1 SAR" else method,
+            "report_calibrated": bool(anchor_res is not None and (data_dir / "outputs" / "anchor_2026" / "report_calibration.json").is_file()),
+            "engine": engine if anchor_res is not None else (get_model_runtime_label(model) if sensor != "Sentinel-1 SAR" else method),
             "device": device,
             "gpu_name": gpu_name,
             "inference_sec": infer_sec,

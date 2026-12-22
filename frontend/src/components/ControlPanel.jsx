@@ -2119,9 +2119,13 @@ const ControlPanel = memo(function ControlPanel({
                     ? summaryStats.engine === "onnx_cuda"
                       ? "U-Net ONNX • GPU CUDA"
                       : "U-Net"
-                    : summaryStats.method === "s1_sar_flood_fallback"
-                      ? "Sentinel-1 SAR"
-                      : "NDVI Fallback"}{" "}
+                    : summaryStats.method === "anchor_2026_4class_report_calibrated"
+                      ? "Mốc chuẩn 2026 • Hiệu chỉnh Bảng 11"
+                      : summaryStats.method === "anchor_2026_4class_ensemble"
+                        ? "Mốc chuẩn 2026 • Ensemble 4 lớp"
+                      : summaryStats.method === "s1_sar_flood_fallback"
+                        ? "Sentinel-1 SAR"
+                        : "NDVI Fallback"}{" "}
                   {summaryStats.engine === "onnx_cuda"
                     ? ""
                     : `(${String(summaryStats.device || "cpu").toUpperCase()})`}

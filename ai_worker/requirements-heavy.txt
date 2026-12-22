@@ -1,4 +1,4 @@
-torch>=2.4.0
+# torch installed separately in Dockerfile (CUDA 12.4 wheel, compatible with host driver 566.07 / CUDA 12.7)
 segmentation-models-pytorch>=0.3.4
 torchmetrics>=1.4.0
 albumentations>=1.4.0
@@ -9,6 +9,7 @@ nvidia-curand>=10.3.0
 geopandas>=1.0.0
 earthengine-api>=1.1.0
 scikit-learn>=1.5.0
+lightgbm>=4.5.0
 scipy>=1.14.0
 rasterio>=1.4.0
 shapely>=2.0.0

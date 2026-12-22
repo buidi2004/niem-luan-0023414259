@@ -70,6 +70,7 @@ services:
       - ./ai_worker/training:/app/training
       - ./ai_worker/labeling:/app/labeling
       - ./ai_worker/tests:/app/tests
+      - ./scripts:/app/scripts
       - ./data:/app/data
       - ./secrets:/app/secrets:ro
     deploy:
